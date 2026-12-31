@@ -25,7 +25,8 @@ final class ScreenshotTests: XCTestCase {
         capture(app, "03 Watch")
 
         // The player controls hide themselves. Tap the picture to bring them back.
-        if !minimize.exists {
+        // A tap toggles them, so a mistimed one hides them again. Try a few times.
+        for _ in 0..<4 where !minimize.waitForExistence(timeout: 2) {
             app.coordinate(withNormalizedOffset: CGVector(dx: 0.25, dy: 0.18)).tap()
         }
         XCTAssertTrue(minimize.waitForExistence(timeout: 5))
