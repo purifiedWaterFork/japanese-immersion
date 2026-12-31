@@ -17,6 +17,10 @@ VARIANTS = {
     "nomask": dict(threshold=0.45, pad=200, mask=False, support=0.25),
     "gentle": dict(threshold=0.25, pad=500, mask=False, support=0.05),
     "gentle-beam": dict(threshold=0.25, pad=500, mask=False, support=0.05, beam=5),
+    "short15": dict(threshold=0.25, pad=300, mask=False, support=0.05, longest=15),
+    "short8": dict(threshold=0.25, pad=300, mask=False, support=0.05, longest=8),
+    "rescue": dict(threshold=0.25, pad=300, mask=False, support=0.05, rescue=3.0),
+    "short15-rescue": dict(threshold=0.25, pad=300, mask=False, support=0.05, longest=15, rescue=3.0),
 }
 
 
@@ -90,7 +94,7 @@ def detect(binary, model, samples, settings, work):
     return [(float(a) / 100, float(b) / 100) for a, b in found]
 
 
-def make_plan(speech, length, at_end, cut):
+def make_plan(speech, length, at_end, cut, longest=WINDOW):
     regions = [r for r in speech if r[1] > r[0]]
     consumed = length
     if not at_end and regions and regions[-1][1] > length - 0.3:
@@ -103,7 +107,7 @@ def make_plan(speech, length, at_end, cut):
             regions = [(a, min(b, cut)) for a, b in regions if a < cut]
     groups = []
     for a, b in regions:
-        if groups and a - groups[-1][1] < 5.0:
+        if groups and a - groups[-1][1] < 5.0 and b - groups[-1][0] <= longest:
             groups[-1] = (groups[-1][0], b)
         else:
             groups.append((a, b))
@@ -124,7 +128,7 @@ def pieces(audio, settings, args, work):
             yield position, samples[:int(consumed * RATE)], None, position
         else:
             speech = detect(args.vad_bin, args.vad_model, samples, settings, work)
-            groups, consumed = make_plan(speech, length, at_end, cut)
+            groups, consumed = make_plan(speech, length, at_end, cut, settings.get("longest", WINDOW))
             for a, b in groups:
                 piece = samples[int(a * RATE):int(b * RATE)].copy()
                 if settings["mask"]:
@@ -137,20 +141,56 @@ def pieces(audio, settings, args, work):
         position += max(consumed, 1.0)
 
 
-def transcribe(audio, settings, args, work):
-    jobs = list(pieces(audio, settings, args, work))
+def run_model(jobs, settings, args, work, prefix):
+    """Returns the raw segments for every job."""
+    if not jobs:
+        return []
     command = [args.cli, "-m", args.model, "-l", "ja", "-sns", "-mc", "0", "-ojf",
                "-bs", str(settings.get("beam", 1)), "-bo", "1"]
     for index, job in enumerate(jobs):
-        path = work / f"piece{index}.wav"
+        path = work / f"{prefix}{index}.wav"
         write_wav(path, job[1])
         command += ["-f", str(path)]
     subprocess.run(command, check=True, capture_output=True)
-    text, dropped, previous, repeats = [], [], None, 0
+    return [json.loads((work / f"{prefix}{index}.wav.json").read_bytes().decode("utf-8", "replace"))["transcription"]
+            for index in range(len(jobs))]
+
+
+def rescue(jobs, outputs, settings, args, work):
+    """Redoes, region by region, any piece that produced too little text for its speech."""
+    again = 0
     for index, (start, samples, speech, window) in enumerate(jobs):
-        data = json.loads((work / f"piece{index}.wav.json").read_bytes().decode("utf-8", "replace"))
+        end = start + len(samples) / RATE
+        inside = [(max(start, window + a), min(end, window + b)) for a, b in speech or []]
+        inside = [(a, b) for a, b in inside if b - a > 0.2]
+        spoken = sum(b - a for a, b in inside)
+        written = sum(len(normalize(x["text"])) for x in outputs[index])
+        if len(inside) < 2 or spoken < 4 or written / spoken >= settings["rescue"]:
+            continue
+        parts = [(a, samples[int((a - start) * RATE):int((b - start) * RATE)]) for a, b in inside]
+        redone = run_model(parts, settings, args, work, f"again{index}-")
+        merged = []
+        for (a, _), segments in zip(parts, redone):
+            for segment in segments:
+                offsets = segment["offsets"]
+                shift = int((a - start) * 1000)
+                merged.append(dict(text=segment["text"],
+                                   offsets={"from": offsets["from"] + shift, "to": offsets["to"] + shift}))
+        if sum(len(normalize(x["text"])) for x in merged) > written:
+            outputs[index] = merged
+            again += 1
+    print(f"rescued {again} pieces")
+
+
+def transcribe(audio, settings, args, work):
+    jobs = list(pieces(audio, settings, args, work))
+    outputs = run_model(jobs, settings, args, work, "piece")
+    if "rescue" in settings:
+        rescue(jobs, outputs, settings, args, work)
+    text, dropped, previous, repeats = [], [], None, 0
+    for (start, samples, speech, window), segments in zip(jobs, outputs):
         length = len(samples) / RATE
-        for segment in data["transcription"]:
+        for segment in segments:
             line = segment["text"].strip()
             a = min(max(0, segment["offsets"]["from"] / 1000), length)
             b = min(max(a, segment["offsets"]["to"] / 1000), length)
