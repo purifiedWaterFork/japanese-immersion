@@ -22,6 +22,14 @@ struct PauseCoordinator {
         return resumeAfter
     }
 
+    func holds(_ reason: Reason) -> Bool { reasons.contains(reason) }
+
+    /// Forgets a reason without resuming, for when the user takes control.
+    mutating func drop(_ reason: Reason) {
+        reasons.remove(reason)
+        if reasons.isEmpty { resumeAfter = false }
+    }
+
     mutating func reset() {
         reasons = []
         resumeAfter = false

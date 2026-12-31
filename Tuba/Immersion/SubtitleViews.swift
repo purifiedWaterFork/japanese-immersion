@@ -3,6 +3,7 @@ import SwiftUI
 /// Wraps individual characters like Japanese text and keeps each one tappable.
 struct CharacterFlow: Layout {
     var centered = true
+    var lineSpacing = 0.0
 
     private func rows(_ subviews: Subviews, width: CGFloat) -> [(indices: [Int], width: CGFloat, height: CGFloat)] {
         var result: [(indices: [Int], width: CGFloat, height: CGFloat)] = []
@@ -23,7 +24,7 @@ struct CharacterFlow: Layout {
 
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
         let lines = rows(subviews, width: proposal.width ?? .greatestFiniteMagnitude)
-        return CGSize(width: lines.map(\.width).max() ?? 0, height: lines.map(\.height).reduce(0, +))
+        return CGSize(width: lines.map(\.width).max() ?? 0, height: lines.map(\.height).reduce(0, +) + lineSpacing * Double(max(0, lines.count - 1)))
     }
 
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
@@ -35,7 +36,7 @@ struct CharacterFlow: Layout {
                 subviews[index].place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(size))
                 x += size.width
             }
-            y += line.height
+            y += line.height + lineSpacing
         }
     }
 }
@@ -43,10 +44,11 @@ struct CharacterFlow: Layout {
 struct TappableSentence: View {
     let text: String
     var centered = true
+    var lineSpacing = 0.0
     let tap: (Int) -> Void
 
     var body: some View {
-        CharacterFlow(centered: centered) {
+        CharacterFlow(centered: centered, lineSpacing: lineSpacing) {
             ForEach(Array(text.enumerated()), id: \.offset) { offset, character in
                 Text(character.isNewline ? " " : String(character))
                     .contentShape(Rectangle())
@@ -63,32 +65,44 @@ struct TappableSentence: View {
 struct SubtitleOverlay: View {
     @Environment(ImmersionController.self) private var immersion
     var bottomInset: CGFloat = 0
+    @State private var dragged: CGFloat = 0
 
     var body: some View {
-        VStack {
-            Spacer(minLength: 0)
-            if let status = immersion.status {
-                Text(status)
-                    .font(.caption)
-                    .padding(.horizontal, 10).padding(.vertical, 4)
-                    .background(.black.opacity(0.7), in: .capsule)
-            }
-            if let cue = immersion.current, immersion.preference != .off {
-                if immersion.visibility == .visible || immersion.revealed {
-                    TappableSentence(text: cue.text) { immersion.open(cue, offset: $0) }
-                        .font(.system(size: immersion.fontSize, weight: .semibold))
+        GeometryReader { area in
+            let style = immersion.style
+            VStack(spacing: 6) {
+                Spacer(minLength: 0)
+                if let status = immersion.status {
+                    Text(status)
+                        .font(.caption)
                         .padding(.horizontal, 10).padding(.vertical, 4)
-                        .background(.black.opacity(0.65), in: .rect(cornerRadius: 8))
-                        .id(cue.id)
-                } else if immersion.visibility == .onDemand {
-                    Button("Show subtitle") { immersion.revealed = true }
-                        .buttonStyle(.glass)
+                        .background(.black.opacity(0.7), in: .capsule)
+                        .foregroundStyle(.white)
+                }
+                if let cue = immersion.current, immersion.preference != .off {
+                    if immersion.visibility == .visible || immersion.revealed {
+                        SubtitleBox(style: style, text: cue.text) { immersion.open(cue, offset: $0) }
+                            .frame(maxWidth: area.size.width * style.width)
+                            // Drag the box up or down to move it.
+                            .gesture(DragGesture(minimumDistance: 12)
+                                .onChanged { dragged = $0.translation.height }
+                                .onEnded { value in
+                                    let change = -value.translation.height / max(1, area.size.height)
+                                    immersion.style.lift = min(0.8, max(0, immersion.style.lift + change))
+                                    dragged = 0
+                                })
+                            .id(cue.id)
+                    } else if immersion.visibility == .onDemand {
+                        Button("Show subtitle") { immersion.revealed = true }
+                            .buttonStyle(.glass)
+                    }
                 }
             }
+            .frame(maxWidth: .infinity)
+            .padding(.horizontal, 12)
+            .offset(y: dragged - min(area.size.height * style.lift, max(0, area.size.height - 80)))
+            .padding(.bottom, 8 + bottomInset)
         }
-        .foregroundStyle(.white)
-        .padding(.horizontal, 12)
-        .padding(.bottom, 8 + bottomInset)
     }
 }
 
@@ -99,6 +113,7 @@ struct TranscriptPanel: View {
     @State private var editing: Cue?
     @State private var draft = ""
     @State private var settings = false
+    @State private var appearance = false
     @State private var follow = true
 
     private var shown: [Cue] {
@@ -122,6 +137,7 @@ struct TranscriptPanel: View {
                     }
                     Toggle("Follow playback", isOn: $follow)
                     Button("Regenerate subtitles", systemImage: "arrow.clockwise") { immersion.regenerate() }
+                    Button("Appearance", systemImage: "textformat.size") { appearance = true }
                     Button("Immersion settings", systemImage: "gearshape") { settings = true }
                 } label: {
                     Image(systemName: "captions.bubble").frame(width: 44, height: 44)
@@ -151,6 +167,12 @@ struct TranscriptPanel: View {
         }
         .padding(.horizontal, 12)
         .sheet(isPresented: $settings) { NavigationStack { ImmersionSettingsView() } }
+        .sheet(isPresented: $appearance) {
+            NavigationStack {
+                SubtitleStyleView()
+                    .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { appearance = false } } }
+            }
+        }
         .alert("Edit subtitle", isPresented: Binding(get: { editing != nil }, set: { if !$0 { editing = nil } })) {
             TextField("Text", text: $draft)
             Button("Save") {

@@ -65,8 +65,8 @@ final class ImmersionController {
     var visibility = SubtitleVisibility(rawValue: UserDefaults.standard.string(forKey: "immersion.visibility") ?? "") ?? .visible {
         didSet { UserDefaults.standard.set(visibility.rawValue, forKey: "immersion.visibility") }
     }
-    var fontSize = UserDefaults.standard.object(forKey: "immersion.fontSize") as? Double ?? 22 {
-        didSet { UserDefaults.standard.set(fontSize, forKey: "immersion.fontSize") }
+    var style = SubtitleStyle.stored() {
+        didSet { style.store() }
     }
     var reviewBeforeMining = UserDefaults.standard.bool(forKey: "immersion.review") {
         didSet { UserDefaults.standard.set(reviewBeforeMining, forKey: "immersion.review") }
@@ -77,13 +77,20 @@ final class ImmersionController {
     var autoPause = UserDefaults.standard.bool(forKey: "immersion.autoPause") {
         didSet { UserDefaults.standard.set(autoPause, forKey: "immersion.autoPause") }
     }
-    var waitForSubtitles = UserDefaults.standard.bool(forKey: "immersion.wait") {
+    var waitForSubtitles = UserDefaults.standard.object(forKey: "immersion.wait") as? Bool ?? true {
         didSet { UserDefaults.standard.set(waitForSubtitles, forKey: "immersion.wait") }
     }
     var generateWholeVideo = UserDefaults.standard.bool(forKey: "immersion.whole") {
         didSet { UserDefaults.standard.set(generateWholeVideo, forKey: "immersion.whole") }
     }
     var revealed = false
+    /// Seconds of audio transcribed per second of work, for this session.
+    private(set) var speed: Double?
+    @ObservationIgnored private var audioSeconds = 0.0
+    @ObservationIgnored private var workSeconds = 0.0
+    @ObservationIgnored private let aligner = KitsuneAligner()
+    /// Set when the user presses play instead of waiting for subtitles.
+    @ObservationIgnored private var skippedWaiting = false
 
     @ObservationIgnored let cache = SubtitleCache()
     @ObservationIgnored let audio = MediaAudio()
@@ -108,7 +115,8 @@ final class ImmersionController {
 
     init(playback: Playback) {
         self.playback = playback
-        cache.purgeExpired()
+        let cache = cache
+        Task.detached(priority: .utility) { cache.purgeExpired() }
         MediaAudio.removeLeftovers()
         observer = playback.player.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.1, preferredTimescale: 600), queue: .main) { @Sendable [weak self] time in
             let seconds = time.seconds
@@ -147,6 +155,7 @@ final class ImmersionController {
         currentIndex = nil
         stopAt = nil
         lastAutoPause = nil
+        skippedWaiting = false
         status = nil
         sourceLabel = ""
         let keep = next?.id
@@ -179,7 +188,7 @@ final class ImmersionController {
             release(.waiting)
             return
         }
-        if waitForSubtitles { hold(.waiting) }
+        if waitForSubtitles && !skippedWaiting { hold(.waiting) }
         let preference = preference
         job = Task { [weak self] in
             await self?.load(clip, preference: preference)
@@ -232,7 +241,7 @@ final class ImmersionController {
         entry = state
         cues = state.cues
         sourceLabel = "Generated on device"
-        if !cues.isEmpty { release(.waiting) }
+        transcriber.preload(model)
         do {
             status = "Fetching audio…"
             let local = clip.id.hasPrefix("local:") ? LocalVideos.shared.url(for: clip.id) : playback.library.downloads.file(for: clip.id)
@@ -243,6 +252,7 @@ final class ImmersionController {
                 let thermal = ProcessInfo.processInfo.thermalState
                 let now = playback.player.currentTime().seconds
                 if now.isFinite { position = playback.seekTarget ?? now }
+                releaseWhenReady(state.coverage, position: position, duration: duration)
                 let gap = state.coverage.gap(from: position, duration: duration)
                     ?? (generateWholeVideo ? state.coverage.gap(from: 0, duration: duration) : nil)
                 guard let gap else {
@@ -265,17 +275,40 @@ final class ImmersionController {
                 let resumesCoverage = state.coverage.spans.contains { abs($0.end - gap.start) < 0.1 }
                 let from = resumesCoverage ? gap.start : max(0, gap.start - 2)
                 let to = min(gap.end, from + SpeechSegmenter.window)
-                var samples = try await MediaAudio.samples(from: file, start: from, end: to)
-                if to < gap.end - 0.5 { samples = Array(samples.prefix(SpeechSegmenter.cut(samples))) }
-                let length = Double(samples.count) / SpeechSegmenter.rate
+                let samples = try await MediaAudio.samples(from: file, start: from, end: to)
+                let window = Double(samples.count) / SpeechSegmenter.rate
+                let atEnd = to >= gap.end - 0.5
+                let started = Date()
+                let detected = await transcriber.speech(in: samples)
+                // Without the detector, fall back to skipping only true silence.
+                let speech = detected ?? (SpeechSegmenter.isSilent(samples) ? [] : [Coverage.Span(start: 0, end: window)])
+                let quiet = Double(SpeechSegmenter.cut(samples)) / SpeechSegmenter.rate
+                let plan = SpeechPlan.make(speech: speech, length: window, atEnd: atEnd, quietCut: quiet)
                 var found: [Cue] = []
-                if length > 0.3 && !SpeechSegmenter.isSilent(samples) {
+                if !plan.groups.isEmpty {
                     let flag = AbortFlag()
                     abort = flag
-                    working = Coverage.Span(start: from, end: from + length)
+                    working = Coverage.Span(start: from, end: from + plan.consumed)
                     do {
-                        let segments = try await transcriber.transcribe(samples, model: model, abort: flag)
-                        found = SpeechSegmenter.cues(segments, offset: from, length: length, samples: samples)
+                        for group in plan.groups {
+                            let piece = SpeechPlan.mask(samples, group: group, speech: speech, rate: SpeechSegmenter.rate)
+                            if piece.count < Int(SpeechSegmenter.rate * 0.2) { continue }
+                            let segments = try await transcriber.transcribe(piece, model: model, abort: flag)
+                            let length = Double(piece.count) / SpeechSegmenter.rate
+                            var cues = SpeechSegmenter.cues(segments, offset: from + group.start, length: length, samples: piece)
+                            cues.removeAll {
+                                SpeechPlan.support(start: $0.start - from, end: $0.end - from, speech: speech) < 0.25
+                            }
+                            if KitsuneAligner.isAvailable && !cues.isEmpty {
+                                // Whisper's timestamps drift; Kitsune hears where each word really is.
+                                let first = Int(group.start * SpeechSegmenter.rate)
+                                let original = Array(samples[first..<min(samples.count, first + piece.count)])
+                                if let tokens = try? await aligner.tokens(in: original) {
+                                    cues = SubtitleAligner.align(cues, to: tokens, offset: from + group.start)
+                                }
+                            }
+                            found += cues
+                        }
                     } catch is CancellationError {
                         working = nil
                         continue
@@ -283,8 +316,9 @@ final class ImmersionController {
                     working = nil
                 }
                 if Task.isCancelled { return }
+                measure(audio: plan.consumed, work: Date().timeIntervalSince(started))
                 // A short or empty decode must still advance, or the same gap repeats forever.
-                let end = max(from + length, gap.start + 1)
+                let end = max(from + plan.consumed, gap.start + 1)
                 let fresh = found.filter { cue in
                     let middle = (cue.start + cue.end) / 2
                     return !state.coverage.spans.contains { middle >= $0.start && middle < $0.end }
@@ -297,12 +331,32 @@ final class ImmersionController {
                 cues = state.cues
                 cache.save(state)
                 status = nil
-                if !state.cues.isEmpty { release(.waiting) }
             }
         } catch is CancellationError {
         } catch {
             if !Task.isCancelled { fail(error.localizedDescription) }
         }
+    }
+
+    /// Playback starts once a couple of lines are ready, or the stretch ahead is known to be silent.
+    static func isReady(cues: [Cue], coverage: Coverage, position: Double, duration: Double) -> Bool {
+        guard let span = coverage.spans.first(where: { $0.start <= position + 0.5 && $0.end > position }) else {
+            return position >= duration - 0.5
+        }
+        let lines = cues.count { $0.end > position && $0.start < span.end }
+        return lines >= 3 || span.end - position >= 30 || span.end >= duration - 0.5
+    }
+
+    private func releaseWhenReady(_ coverage: Coverage, position: Double, duration: Double) {
+        if pauses.holds(.waiting), Self.isReady(cues: cues, coverage: coverage, position: position, duration: duration) {
+            release(.waiting)
+        }
+    }
+
+    private func measure(audio: Double, work: Double) {
+        audioSeconds += audio
+        workSeconds += work
+        if workSeconds > 0.5 { speed = audioSeconds / workSeconds }
     }
 
     private func stopJob() {
@@ -315,14 +369,28 @@ final class ImmersionController {
 
     private func setActive(_ value: Bool) {
         active = value
-        if value { cache.purgeExpired() } else { abort?.set() }
+        if value {
+            let cache = cache
+            Task.detached(priority: .utility) { cache.purgeExpired() }
+        } else {
+            abort?.set()
+        }
     }
 
     // MARK: Playback position
 
     private func tick(_ time: Double) {
         guard time.isFinite else { return }
-        attachVideoOutput()
+        if pauses.holds(.waiting) && playback.wantsPlayback {
+            // Play was pressed while waiting: respect it for the rest of this video.
+            pauses.drop(.waiting)
+            skippedWaiting = true
+        } else if waitForSubtitles && !skippedWaiting && playback.wantsPlayback && job != nil,
+                  let coverage = entry?.coverage, sourceLabel == "Generated on device",
+                  playback.duration - time > 1, !coverage.spans.contains(where: { time >= $0.start - 0.5 && time < $0.end }) {
+            // Seeked, or caught up with generation.
+            hold(.waiting)
+        }
         // A seek far from the chunk being transcribed makes that work stale.
         if let working, time < working.start - 5 || time > working.end + 30,
            entry?.coverage.gap(from: time, duration: .greatestFiniteMagnitude)?.start == time {
@@ -407,6 +475,7 @@ final class ImmersionController {
     }
 
     func open(_ cue: Cue, offset: Int) {
+        attachVideoOutput()
         hold(.lookup)
         stopAt = nil
         lookup = WordLookup(cue: cue, offset: offset)
@@ -425,8 +494,11 @@ final class ImmersionController {
         }
         let local = clip.id.hasPrefix("local:") ? LocalVideos.shared.url(for: clip.id) : playback.library.downloads.file(for: clip.id)
         let file = try? await audio.file(for: clip, local: local)
+        // Caption and older timings are re-checked against the audio before clipping.
+        var timed = cue
+        if let file, KitsuneAligner.isAvailable { timed = await retimed(cue, audio: file) }
         var request = ReviewRequest(videoTitle: clip.title, audio: file,
-                                    start: max(0, cue.start - padding), end: cue.end + padding,
+                                    start: max(0, timed.start - padding), end: timed.end + padding,
                                     frameTime: playback.player.currentTime().seconds, sentence: cue.text)
         var frame = currentFrame()
         if reviewBeforeMining {
@@ -450,6 +522,14 @@ final class ImmersionController {
         return MiningContext(sentence: request.sentence, videoTitle: clip.title, sourceURL: link,
                              start: request.start, end: request.end,
                              screenshot: frame?.jpegData(compressionQuality: 0.8), sentenceAudio: clipped)
+    }
+
+    private func retimed(_ cue: Cue, audio file: URL) async -> Cue {
+        let from = max(0, cue.start - 3)
+        let to = min(cue.end + 3, from + 30)
+        guard let samples = try? await MediaAudio.samples(from: file, start: from, end: to),
+              let tokens = try? await aligner.tokens(in: samples) else { return cue }
+        return SubtitleAligner.align([cue], to: tokens, offset: from).first ?? cue
     }
 
     func finishReview(_ result: ReviewRequest?) {

@@ -23,12 +23,9 @@ struct ImmersionSettingsView: View {
                 Picker("Visibility", selection: $immersion.visibility) {
                     ForEach(SubtitleVisibility.allCases) { Text($0.label).tag($0) }
                 }
-                VStack(alignment: .leading) {
-                    Text("Text size: \(Int(immersion.fontSize))")
-                    Slider(value: $immersion.fontSize, in: 14...40, step: 1)
-                }
+                NavigationLink("Appearance") { SubtitleStyleView() }
                 Toggle("Pause after each sentence", isOn: $immersion.autoPause)
-                Toggle("Wait for first subtitles", isOn: $immersion.waitForSubtitles)
+                Toggle("Pause until subtitles are ready", isOn: $immersion.waitForSubtitles)
                 Toggle("Generate the whole video", isOn: $immersion.generateWholeVideo)
                 Button("Delete all generated subtitles", role: .destructive) {
                     immersion.cache.removeAll()
@@ -62,6 +59,9 @@ struct ImmersionSettingsView: View {
                         .textInputAutocapitalization(.never).autocorrectionDisabled()
                     Button("Download model (about 1.5 GB)") { models.download(address) }
                     Button("Import model file") { importing = true }
+                }
+                if let speed = immersion.speed {
+                    LabeledContent("Transcription speed", value: String(format: "%.1fx real time", speed))
                 }
                 if let error = models.error { Text(error).foregroundStyle(.red) }
             } header: {

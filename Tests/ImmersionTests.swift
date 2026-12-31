@@ -45,6 +45,31 @@ final class ImmersionTests: XCTestCase {
         XCTAssertFalse(pauses.release(.lookup))
     }
 
+    func testSpeechPlanSkipsSilenceAndCarriesUnfinishedSpeech() {
+        let span = { (a: Double, b: Double) in Coverage.Span(start: a, end: b) }
+        let quiet = SpeechPlan.make(speech: [], length: 28, atEnd: false, quietCut: 25)
+        XCTAssertTrue(quiet.groups.isEmpty)
+        XCTAssertEqual(quiet.consumed, 28)
+        let split = SpeechPlan.make(speech: [span(1, 3), span(4, 6), span(20, 22)], length: 28, atEnd: false, quietCut: 25)
+        XCTAssertEqual(split.groups, [span(1, 6), span(20, 22)])
+        let carried = SpeechPlan.make(speech: [span(1, 3), span(20, 28)], length: 28, atEnd: false, quietCut: 25)
+        XCTAssertEqual(carried.groups, [span(1, 3)])
+        XCTAssertEqual(carried.consumed, 19.9, accuracy: 0.001)
+        let masked = SpeechPlan.mask([Float](repeating: 1, count: 100), group: span(0, 10), speech: [span(0, 2), span(5, 10)], rate: 10)
+        XCTAssertEqual(masked.reduce(0, +), 70)
+        XCTAssertEqual(SpeechPlan.support(start: 0, end: 4, speech: [span(3, 9)]), 0.25)
+    }
+
+    @MainActor func testWaitsForAFewLinesOrKnownSilence() {
+        var coverage = Coverage()
+        coverage.insert(0, 10)
+        let lines = (0..<3).map { Cue(start: Double($0) * 2, end: Double($0) * 2 + 1, text: "a") }
+        XCTAssertTrue(ImmersionController.isReady(cues: lines, coverage: coverage, position: 0, duration: 600))
+        XCTAssertFalse(ImmersionController.isReady(cues: Array(lines.prefix(1)), coverage: coverage, position: 0, duration: 600))
+        coverage.insert(10, 40)
+        XCTAssertTrue(ImmersionController.isReady(cues: [], coverage: coverage, position: 0, duration: 600))
+    }
+
     @MainActor func testCueIndex() {
         let cues = [Cue(start: 1, end: 2, text: "a"), Cue(start: 3, end: 4, text: "b")]
         XCTAssertNil(ImmersionController.index(in: cues, at: 0.5))

@@ -1,90 +1,5 @@
 import SwiftUI
 
-struct Following: View {
-    @Environment(Library.self) var store
-    @State private var clips: [Clip] = []
-    @State private var failed = 0
-    @State private var busy = false
-    @State private var filter = "All"
-    var body: some View {
-        ScrollView {
-            LazyVStack(alignment:.leading, spacing:16) {
-                if store.data.follows.isEmpty {
-                    ContentUnavailableView("Follow your favorites", systemImage:"person.2", description:Text("Use the menu beside a video to follow its channel on this device."))
-                } else {
-                    ScrollView(.horizontal) {
-                        HStack {
-                            ForEach(store.data.follows, id: \.channelID) { item in
-                                NavigationLink {
-                                     ChannelView(owner:item)
-                                } label: {
-                                    VStack {
-                                        Poster(clip:item,size:.compact).frame(width:62,height:62).clipShape(Circle())
-                                        Text(item.channel).font(.caption).lineLimit(1).frame(width:85)
-                                    }
-                                }.buttonStyle(.plain)
-                            }
-                        }
-                    }.scrollIndicators(.hidden).modifier(FeedScrollFeedback(horizontal:true))
-                    Picker("Uploads",selection:$filter) {
-                        ForEach(["All","Unwatched","Live"],id:\.self) { Text($0) }
-                    }.pickerStyle(.segmented)
-                    if busy { ProgressView().frame(maxWidth:.infinity) }
-                    if failed > 0 { Text("Couldn’t refresh \(failed) channels. Pull down to retry.").font(.callout).foregroundStyle(.secondary) }
-                    ForEach(clips.filter { item in
-                        !store.membersOnly.contains(item.id) && !store.data.hidden.contains(item.id) && (filter == "All" ||
-                            (filter == "Unwatched" && !store.data.seen(item.id)) ||
-                            (filter == "Live" && item.length.uppercased() == "LIVE"))
-                    }) { clip in VideoCard(clip:clip) }
-                }
-            }.padding(.horizontal)
-        }.modifier(FeedScrollFeedback()).oledCanvas().navigationTitle("Following").task(id:store.data.follows) { await refresh() }.refreshable { await refresh() }
-    }
-
-    func refresh() async {
-        busy = true
-        defer { busy = false }
-        var latest: [Clip] = []
-        var errors = 0
-        let channels = store.data.follows
-        for start in stride(from:0,to:channels.count,by:4) {
-            if Task.isCancelled { return }
-            await withTaskGroup(of: [Clip]?.self) { group in
-                for owner in channels.dropFirst(start).prefix(4) {
-                    group.addTask {
-                        guard let page = try? await Catalog.shared.page(.channel(owner.channelID)) else { return nil }
-                        return page.clips.prefix(12).map { clip in
-                            var c = clip
-                            c.channel = owner.channel
-                            c.channelID = owner.channelID
-                            return c
-                        }
-                    }
-                }
-                for await batch in group {
-                    if let batch { latest += batch } else { errors += 1 }
-                }
-            }
-        }
-        guard !Task.isCancelled else { return }
-        failed = errors
-        var seen = Set<String>()
-        clips = latest.compactMap { clip -> (clip:Clip,age:Int)? in
-            guard seen.insert(clip.id).inserted else { return nil }
-            return (clip,Self.age(clip.detail))
-        }.sorted { $0.age < $1.age }.map(\.clip)
-    }
-    nonisolated static func age(_ detail:String) -> Int {
-        let words = detail.lowercased().split(separator:" ")
-        for (index,word) in words.enumerated() where index > 0 {
-            for (prefix,seconds) in ["second":1,"minute":60,"hour":3600,"day":86400,"week":604800,"month":2592000,"year":31536000] where word.hasPrefix(prefix) {
-                return min(9999,max(0,Int(words[index-1]) ?? 1)) * seconds
-            }
-        }
-        return Int.max
-    }
-}
-
 struct LikedView: View {
     @Environment(YouTubeAccount.self) private var account
     @Environment(Library.self) private var store
@@ -192,62 +107,163 @@ struct ClipList: View {
     }
 }
 
+/// The You tab.
 struct LibraryView: View {
     @Environment(YouTubeAccount.self) private var account
     @Environment(Library.self) var store
     @Binding var settings: Bool
     @State private var newList = false
     @State private var name = ""
+    @State private var problem:String?
+
     var body: some View {
-        @Bindable var store = store
-        List {
-            Group {
+        ScrollView {
+            LazyVStack(alignment:.leading,spacing:22) {
                 if let warning = store.warning { Text(warning).foregroundStyle(.orange) }
-                Section {
-                    NavigationLink { ClipList(name:"Queue", clips:$store.data.queue) } label: { Label("Queue",systemImage:"text.line.first.and.arrowtriangle.forward") }
-                    NavigationLink { ClipList(name:"Watch Later",clips:$store.data.saved) } label: { Label("Watch Later",systemImage:"bookmark") }
-                    NavigationLink { LikedView() } label: { Label("Liked",systemImage:"hand.thumbsup") }
-                    NavigationLink { Following() } label: { Label("Following",systemImage:"play.rectangle.on.rectangle") }
-                    NavigationLink { DownloadsView() } label: { Label("Downloads",systemImage:"arrow.down.circle") }
-                    NavigationLink { LibraryHistory() } label: { Label("History",systemImage:"clock.arrow.circlepath") }
-                    NavigationLink { LocalVideosView() } label: { Label("Local videos",systemImage:"film") }
-                    NavigationLink { ImmersionSettingsView() } label: { Label("Immersion",systemImage:"character.book.closed") }
-                } header: { Text("On this device") }
-                Section("YouTube") {
-                    AccountLink()
+                header
+                if !store.data.history.isEmpty { history }
+                playlists
+                VStack(spacing:0) {
+                    row("Downloads","arrow.down.circle") { DownloadsView() }
+                    row("Local videos","film") { LocalVideosView() }
+                    row("Immersion","character.book.closed") { ImmersionSettingsView() }
+                    row("History","clock.arrow.circlepath") { LibraryHistory() }
                     if account.connected {
-                        if let channel = account.channel {
-                            NavigationLink {
-                                ChannelView(owner:Clip(id:"",title:channel.snippet.title,channel:channel.snippet.title,channelID:channel.id))
-                            } label: { Label("My channel",systemImage:"person.crop.circle") }
+                        row("YouTube history","clock.badge.checkmark") { AccountHistory() }
+                    }
+                    row("YouTube account","person.badge.key") { AccountView() }
+                }
+            }.padding(.horizontal).padding(.vertical,12)
+        }
+        .modifier(FeedScrollFeedback())
+        .oledCanvas()
+        .navigationTitle("You")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement:.topBarTrailing) {
+                Button("Settings",systemImage:"gearshape") { settings = true }
+            }.sharedBackgroundVisibility(.hidden)
+        }
+        .alert("New playlist",isPresented:$newList) {
+            TextField("Name",text:$name)
+            Button("Cancel",role:.cancel) {}
+            if account.connected && account.canWrite {
+                Button("Create on YouTube") { createRemote() }
+            }
+            Button("Create on this device") {
+                let key = name.trimmingCharacters(in:.whitespacesAndNewlines)
+                if !key.isEmpty && store.data.lists[key] == nil { store.data.lists[key] = [] }
+            }
+        }
+        .accountProblem($problem)
+    }
+
+    private var header:some View {
+        let title = account.channel?.snippet.title ?? (account.connected ? "Connected" : "Sign in")
+        let owner = Clip(id:"",title:title,channel:title,channelID:account.channel?.id ?? "")
+        return NavigationLink {
+            if account.channel != nil { ChannelView(owner:owner) } else { AccountView() }
+        } label: {
+            HStack(spacing:14) {
+                ChannelAvatar(clip:owner,size:72)
+                VStack(alignment:.leading,spacing:4) {
+                    Text(title).font(.title2.bold()).lineLimit(2)
+                    Text(account.channel != nil ? "View channel" : "Your YouTube account")
+                        .font(.subheadline).foregroundStyle(.secondary)
+                }
+                Spacer(minLength:0)
+                Image(systemName:"chevron.right").foregroundStyle(.secondary)
+            }.contentShape(Rectangle())
+        }.buttonStyle(.plain)
+    }
+
+    private var history:some View {
+        VStack(alignment:.leading,spacing:10) {
+            HStack {
+                Text("History").font(.title3.bold())
+                Spacer()
+                NavigationLink("View all") { LibraryHistory() }.font(.subheadline.weight(.semibold))
+            }
+            ScrollView(.horizontal) {
+                LazyHStack(alignment:.top,spacing:12) {
+                    ForEach(Array(store.data.history.prefix(12))) { VideoCard(clip:$0).frame(width:210) }
+                }
+            }.scrollIndicators(.hidden).modifier(FeedScrollFeedback(horizontal:true))
+        }
+    }
+
+    private var playlists:some View {
+        @Bindable var store = store
+        return VStack(alignment:.leading,spacing:10) {
+            HStack {
+                Text("Playlists").font(.title3.bold())
+                Spacer()
+                Button("New playlist",systemImage:"plus") { name = ""; newList = true }
+                    .labelStyle(.iconOnly).font(.title3).frame(minWidth:44,minHeight:44)
+            }
+            ScrollView(.horizontal) {
+                LazyHStack(alignment:.top,spacing:12) {
+                    tile("Watch Later","clock",store.data.saved.first) { ClipList(name:"Watch Later",clips:$store.data.saved) }
+                    tile("Liked","hand.thumbsup",account.likedVideos.first ?? store.data.liked.first) { LikedView() }
+                    tile("Queue","text.line.first.and.arrowtriangle.forward",store.data.queue.first) {
+                        ClipList(name:"Queue",clips:$store.data.queue)
+                    }
+                    if account.connected {
+                        ForEach(account.playlists) { playlist in
+                            tile(playlist.snippet.title,"list.and.film",nil) { PlaylistView(playlist:playlist) }
                         }
-                        NavigationLink { AccountHistory() } label: { Label("YouTube history",systemImage:"clock.arrow.circlepath") }
+                        if account.next["playlists"] != nil {
+                            Button("Load more") { Task { await account.refresh(more:"playlists") } }
+                                .buttonStyle(.glass).disabled(account.busy)
+                        }
                     }
-                }
-                Section("Playlists") {
-                    Button("New playlist",systemImage:"plus") { name = ""; newList = true }
                     ForEach(store.data.lists.keys.sorted(),id:\.self) { key in
-                        NavigationLink {
+                        tile(key,"iphone",store.data.lists[key]?.first) {
                             ClipList(name:key,clips:Binding(get:{store.data.lists[key] ?? []}, set:{store.data.lists[key] = $0}))
-                        } label: { Label(key,systemImage:"play.rectangle.on.rectangle") }
-                            .swipeActions { Button("Delete",role:.destructive) { store.data.lists[key] = nil } }
+                        }.contextMenu { Button("Delete",systemImage:"trash",role:.destructive) { store.data.lists[key] = nil } }
                     }
                 }
-            }.tubaRowBackground()
-        }.oledList().navigationTitle("Library")
-            .toolbar {
-                ToolbarItem(placement:.topBarTrailing) {
-                    Button("Settings",systemImage:"gearshape") { settings = true }
-                }.sharedBackgroundVisibility(.hidden)
-            }
-            .alert("New playlist",isPresented:$newList) {
-                TextField("Name",text:$name)
-                Button("Cancel",role:.cancel) {}
-                Button("Create") {
-                    let key = name.trimmingCharacters(in:.whitespacesAndNewlines)
-                    if !key.isEmpty && store.data.lists[key] == nil { store.data.lists[key] = [] }
-                }.disabled(name.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty || store.data.lists[name] != nil)
-            }
+            }.scrollIndicators(.hidden).modifier(FeedScrollFeedback(horizontal:true))
+        }
+    }
+
+    private func tile<Destination:View>(_ title:String,_ icon:String,_ cover:Clip?,
+                                        @ViewBuilder destination:@escaping () -> Destination) -> some View {
+        NavigationLink { destination() } label: {
+            VStack(alignment:.leading,spacing:6) {
+                Group {
+                    if let cover, Clip.valid(cover.id) { Poster(clip:cover,size:.card) }
+                    else { Rectangle().fill(.quaternary) }
+                }
+                .frame(width:150,height:84)
+                .overlay(alignment:.bottomTrailing) {
+                    Image(systemName:icon).font(.caption.bold()).foregroundStyle(.white)
+                        .padding(5).background(.black.opacity(0.75),in:.rect(cornerRadius:4)).padding(6)
+                }
+                .clipShape(.rect(cornerRadius:10))
+                Text(title).font(.footnote.weight(.medium)).lineLimit(2).multilineTextAlignment(.leading)
+            }.frame(width:150,alignment:.leading)
+        }.buttonStyle(.plain)
+    }
+
+    private func row<Destination:View>(_ title:String,_ icon:String,
+                                       @ViewBuilder destination:@escaping () -> Destination) -> some View {
+        NavigationLink { destination() } label: {
+            HStack(spacing:16) {
+                Image(systemName:icon).font(.title3).frame(width:28)
+                Text(title)
+                Spacer()
+            }.frame(minHeight:52).contentShape(Rectangle())
+        }.buttonStyle(.plain)
+    }
+
+    private func createRemote() {
+        let title = name.trimmingCharacters(in:.whitespacesAndNewlines)
+        guard !title.isEmpty else { return }
+        Task {
+            do { _ = try await account.createPlaylist(title) }
+            catch { problem = error.localizedDescription }
+        }
     }
 }
 

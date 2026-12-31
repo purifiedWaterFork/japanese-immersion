@@ -328,15 +328,14 @@ struct RootView: View {
                         .toolbar(.hidden,for:.navigationBar)
                         .navigationDestination(isPresented:$search) { SearchView() }
                         .navigationDestination(for:ExploreDestination.self) { destination in
-                            Group {
-                                if destination.feed == ExploreCategory.music.feed { MusicFeed() }
-                                else { Browsing(feed:destination.feed).navigationTitle(destination.title) }
-                            }.toolbar(.visible,for:.navigationBar)
+                            Browsing(feed:destination.feed).navigationTitle(destination.title)
+                                .toolbar(.visible,for:.navigationBar)
                         }
                         // Overlay keeps the scroll view's safe area fixed as the header hides.
                         .overlay(alignment:.top) {
                             if showHeader {
-                                HStack(spacing:10) {
+                                HStack(spacing:2) {
+                                    BrandLogo()
                                     Spacer()
                                     Button { TubaHaptic.buttons.play(); notifications = true } label: {
                                         ZStack(alignment:.topTrailing) {
@@ -351,7 +350,8 @@ struct RootView: View {
                                     Button { TubaHaptic.buttons.play(); search = true } label: { homeIcon("Search",symbol:"magnifyingglass") }
                                     Button { TubaHaptic.buttons.play(); settings = true } label: { homeIcon("Settings",symbol:"gearshape") }
                                 }.buttonStyle(.plain)
-                                .frame(height:56).padding(.horizontal)
+                                .frame(height:52).padding(.leading,12).padding(.trailing,4)
+                                .background { CanvasColor().ignoresSafeArea(edges:.top) }
                                 .transition(.move(edge:.top).combined(with:.opacity))
                             }
                         }
@@ -362,10 +362,10 @@ struct RootView: View {
                     NavigationStack { Browsing(feed:.shorts,autoPlayShorts:directShorts && tab == 1 && !skipDirectShorts).navigationTitle("Shorts") }.modifier(LegacyMiniPlayerInset())
                 }
             }
-            Tab("Music", systemImage: "music.note", value: 2) {
-                NavigationStack { MusicFeed() }.modifier(LegacyMiniPlayerInset())
+            Tab("Subscriptions", systemImage: "play.square.stack", value: 2) {
+                NavigationStack { Following() }.modifier(LegacyMiniPlayerInset())
             }
-            Tab("Library", systemImage: "square.stack.fill", value: 3) {
+            Tab("You", systemImage: "person.crop.circle", value: 3) {
                 NavigationStack { LibraryView(settings: $settings) }.modifier(LegacyMiniPlayerInset())
             }
         }

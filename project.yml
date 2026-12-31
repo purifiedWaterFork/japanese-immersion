@@ -24,8 +24,18 @@ targets:
   Tuba:
     type: application
     platform: iOS
-    sources: [Tuba]
+    sources:
+      - Tuba
+      - path: Frameworks/Kitsune
+        type: folder
+        buildPhase: resources
     dependencies:
+      - framework: Frameworks/onnxruntime.xcframework
+        embed: false
+      - sdk: CoreML.framework
+      - sdk: Network.framework
+      - sdk: Security.framework
+      - sdk: SystemConfiguration.framework
       - package: YouTubeKit
       - framework: Frameworks/whisper.xcframework
         embed: false

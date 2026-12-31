@@ -8,3 +8,5 @@ extern "C" {
 #ifdef __cplusplus
 }
 #endif
+
+#include "../Immersion/Align/KitsuneShim.h"

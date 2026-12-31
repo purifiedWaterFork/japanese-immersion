@@ -21,22 +21,13 @@ struct ClipActions: View {
     @Environment(Library.self) var store
     @Environment(Playback.self) var p
     let clip: Clip
+    let save: () -> Void
     var body: some View {
         SaveButton(clip: clip)
         DownloadButton(clip:clip)
         Button("Play next", systemImage: "text.line.first.and.arrowtriangle.forward") { p.enqueue(clip, first: true) }
-        Button("Add to queue", systemImage: "text.badge.plus") { p.enqueue(clip) }
-        if !store.playlists.isEmpty {
-            Menu("Add to playlist", systemImage: "music.note.list") {
-                ForEach(store.playlists.keys.sorted(), id: \.self) { key in
-                    Button(key) {
-                        if store.data.lists[key]?.contains(where: { $0.id == clip.id }) == false {
-                            store.data.lists[key]?.append(clip)
-                        }
-                    }
-                }
-            }
-        }
+        Button("Add to queue", systemImage: "text.line.last.and.arrowtriangle.forward") { p.enqueue(clip) }
+        Button("Save to playlist", systemImage: "text.badge.plus", action: save)
         if !clip.channelID.isEmpty {
             let following = store.followedIDs.contains(clip.channelID)
             Button(following ? "Unfollow locally" : "Follow on device", systemImage: following ? "person.badge.minus" : "person.badge.plus") {
@@ -82,10 +73,13 @@ struct VideoCard: View {
     @AppStorage("progressRGB") private var progressRGB = Palette.red
     let clip: Clip
     var compact = false
+    /// Phone feeds run the thumbnail to the screen edges.
+    var edgeToEdge = false
     var preview:HomePreview?
     var visibility:((Bool) -> Void)?
     @Environment(Playback.self) var p
     @Environment(Library.self) var store
+    @State private var saving = false
     private func playClip() {
         TubaHaptic.buttons.play()
         let saved = store.privateMode ? nil : store.positions[clip.id]
@@ -99,80 +93,88 @@ struct VideoCard: View {
         let layout = compact ? AnyLayout(HStackLayout(alignment: .top, spacing: 12)) :
             AnyLayout(VStackLayout(alignment: .leading, spacing: 10))
         layout {
-            Button { playClip() } label: {
-                Poster(clip: clip,size:compact ? .card : .thumbnail)
-                    .aspectRatio(16/9, contentMode: .fit)
-                    .overlay {
-                        if let preview,preview.active == clip.id,let player = preview.player {
-                            HomePreviewPicture(preview:preview,player:player)
-                        }
-                    }
-                    .overlay(alignment:.topTrailing) { UnwatchedBadge(clip:clip) }
-                    .overlay(alignment: .bottomTrailing) {
-                        if clip.live == true || !clip.length.isEmpty {
-                            Text(clip.live == true ? "LIVE" : clip.length).font(.caption2.bold().monospacedDigit())
-                                .foregroundStyle(.white).padding(4)
-                                .background(clip.live == true ? Color.red : .black.opacity(0.78), in: .rect(cornerRadius: 5)).padding(7)
-                        }
-                    }
-                    .overlay(alignment: .bottom) {
-                        if clip.live != true,let progress = store.progress[clip.id], !store.privateMode {
-                            ProgressView(value: progress).tint(Palette.color(progressRGB))
-                        }
-                    }.clipShape(.rect(cornerRadius: compact ? 10 : 16))
-            }.accessibilityLabel("Play " + clip.title).frame(width: compact ? 132 : nil)
-                .onScrollVisibilityChange(threshold:0.75) { visibility?($0) }
-                .overlay(alignment:.bottomLeading) {
-                    if let preview,preview.active == clip.id,preview.player != nil {
-                        Button(preview.muted ? "Unmute preview" : "Mute preview",
-                               systemImage:preview.muted ? "speaker.slash.fill" : "speaker.wave.2.fill") {
-                            TubaHaptic.buttons.play()
-                            preview.muted.toggle()
-                        }.labelStyle(.iconOnly).buttonStyle(.plain)
-                            .foregroundStyle(.white).frame(width:44,height:44)
-                            .background(.black.opacity(0.7),in:Circle()).padding(5)
-                    }
-                }
-            HStack(alignment: .top, spacing: 8) {
-                VStack(alignment: .leading, spacing: 4) {
+            thumbnail
+            HStack(alignment: .top, spacing: 12) {
+                if !compact && !clip.channel.isEmpty { avatar }
+                VStack(alignment: .leading, spacing: 3) {
                     Button { playClip() } label: {
-                        Text(clip.title).font(compact ? .subheadline.weight(.semibold) : .headline)
+                        Text(clip.title).font(compact ? .subheadline : .callout.weight(.medium))
                             .multilineTextAlignment(.leading).lineLimit(2)
                     }
-                    if !clip.channel.isEmpty {
-                        let channels = clip.channels
-                        if channels.count > 1 {
-                            VStack(alignment:.leading,spacing:3) {
-                                ForEach(Array(channels.prefix(2).enumerated()),id:\.offset) { _,entry in
-                                    if !entry.id.isEmpty {
-                                        NavigationLink {
-                                            ChannelView(owner:entry.ownerClip)
-                                        } label: { ChannelIdentity(clip:entry.ownerClip,compact:true) }
-                                    } else {
-                                        ChannelIdentity(clip:entry.ownerClip,compact:true)
-                                    }
-                                }
-                                if channels.count > 2 {
-                                    Text("+\(channels.count - 2) more").font(.caption2).foregroundStyle(.secondary)
-                                }
-                            }
-                        } else if !clip.channelID.isEmpty {
-                            NavigationLink {
-                                ChannelView(owner:clip)
-                            } label: { ChannelIdentity(clip:clip,compact:true) }
-                        } else { Text(clip.channel).foregroundStyle(.secondary).lineLimit(1) }
+                    if compact {
+                        if !clip.channel.isEmpty { Text(channelName).foregroundStyle(.secondary).lineLimit(1) }
+                        if !clip.metadata.isEmpty { Text(clip.metadata).foregroundStyle(.secondary).lineLimit(1) }
+                    } else {
+                        let line = [channelName,clip.metadata].filter { !$0.isEmpty }.joined(separator:" · ")
+                        if !line.isEmpty { Text(line).foregroundStyle(.secondary).lineLimit(2) }
                     }
-                    let metadata = clip.metadata
-                    if !metadata.isEmpty { Text(metadata).foregroundStyle(.secondary).lineLimit(1) }
                 }.font(.caption)
                 Spacer(minLength: 0)
                 if clip.id == "fixture" { SaveButton(clip: clip).labelStyle(.iconOnly) }
                 else {
-                    Menu { ClipActions(clip: clip) } label: { Image(systemName: "ellipsis").frame(width: 32,height: 32) }
-                        .accessibilityLabel("Video actions")
+                    Menu { ClipActions(clip: clip,save:{ saving = true }) } label: {
+                        Image(systemName: "ellipsis").rotationEffect(.degrees(90))
+                            .frame(width: 32,height: 32).contentShape(Rectangle())
+                    }.accessibilityLabel("Video actions")
+                }
+            }.padding(.horizontal, edgeToEdge && !compact ? 12 : 0)
+        }
+        .buttonStyle(.plain)
+        .contextMenu { ClipActions(clip: clip,save:{ saving = true }) }
+        .sheet(isPresented:$saving) { SaveSheet(clip:clip) }
+    }
+
+    private var channelName:String {
+        // Most cards have a single creator. Skip building the collaborator list.
+        guard !(clip.collaborators ?? []).isEmpty else { return clip.channel }
+        let channels = clip.channels
+        return channels.count > 1 ? "\(channels[0].name) and \(channels.count - 1) more" : clip.channel
+    }
+
+    @ViewBuilder private var avatar:some View {
+        if clip.channelID.isEmpty {
+            ChannelAvatar(clip:clip)
+        } else {
+            NavigationLink { ChannelView(owner:clip) } label: { ChannelAvatar(clip:clip) }
+                .accessibilityLabel("Channel " + clip.channel)
+        }
+    }
+
+    private var thumbnail:some View {
+        Button { playClip() } label: {
+            Poster(clip: clip,size:compact ? .card : .thumbnail)
+                .aspectRatio(16/9, contentMode: .fit)
+                .overlay {
+                    if let preview,preview.active == clip.id,let player = preview.player {
+                        HomePreviewPicture(preview:preview,player:player)
+                    }
+                }
+                .overlay(alignment:.topTrailing) { UnwatchedBadge(clip:clip) }
+                .overlay(alignment: .bottomTrailing) {
+                    if clip.live == true || !clip.length.isEmpty {
+                        Text(clip.live == true ? "LIVE" : clip.length).font(.caption2.weight(.semibold).monospacedDigit())
+                            .foregroundStyle(.white).padding(.horizontal,5).padding(.vertical,2)
+                            .background(clip.live == true ? Color.red : .black.opacity(0.8), in: .rect(cornerRadius: 4)).padding(8)
+                    }
+                }
+                .overlay(alignment: .bottom) {
+                    if clip.live != true,let progress = store.progress[clip.id], !store.privateMode {
+                        ProgressView(value: progress).tint(Palette.color(progressRGB))
+                    }
+                }.clipShape(.rect(cornerRadius: compact ? 8 : (edgeToEdge ? 0 : 12)))
+        }.accessibilityLabel("Play " + clip.title).frame(width: compact ? 150 : nil)
+            .onScrollVisibilityChange(threshold:0.75) { visibility?($0) }
+            .overlay(alignment:.bottomLeading) {
+                if let preview,preview.active == clip.id,preview.player != nil {
+                    Button(preview.muted ? "Unmute preview" : "Mute preview",
+                           systemImage:preview.muted ? "speaker.slash.fill" : "speaker.wave.2.fill") {
+                        TubaHaptic.buttons.play()
+                        preview.muted.toggle()
+                    }.labelStyle(.iconOnly).buttonStyle(.plain)
+                        .foregroundStyle(.white).frame(width:44,height:44)
+                        .background(.black.opacity(0.7),in:Circle()).padding(5)
                 }
             }
-        }.buttonStyle(.plain).contextMenu { ClipActions(clip: clip) }
     }
 }
 
@@ -241,9 +243,12 @@ struct FeedScrollFeedback:ViewModifier {
 // Track direction without publishing every point of motion to the grid.
 final class HomeScroll {
     let ticks = ScrollTicks()
+    /// Last reported distance from the top.
+    private(set) var offset:CGFloat = 0
     private var anchor:CGFloat = 0
     private var visible = true
     func update(_ y:CGFloat) -> Bool? {
+        offset = y
         if y <= 8 {
             anchor = 0
             guard !visible else { return nil }
@@ -311,6 +316,9 @@ struct Browsing: View {
     @AppStorage("flowDiscovery") private var discovery = false
     @AppStorage("signedInHomeMode") private var homeMode = HomeMode.hybrid
     @State private var personalized = true
+    /// A Home category chip. Nil means All or Explore.
+    @State private var topic:String?
+    @Environment(\.horizontalSizeClass) private var widthClass
     @State private var window = FeedWindow()
     @AppStorage("homeShelfDismissalsV1") private var dismissedData = Data()
     @State private var privateDismissals = ShelfDismissals()
@@ -338,6 +346,10 @@ struct Browsing: View {
         return Set(page.homeShelves.filter { state.hidden(shelfKey($0)) }.flatMap(\.ids))
     }
     @State private var loadedKey:FeedKey?
+    /// True while the rows on screen came from disk and haven't been refreshed.
+    @State private var stale = false
+    /// A refresh that arrived while the viewer was further down the old feed.
+    @State private var held:FeedWindow?
     private var page:Page { window.page }
     private var hasReserve:Bool {
         flowActive && source == .shorts && window.recommendation?.page.reserve?.hasItems == true
@@ -378,7 +390,9 @@ struct Browsing: View {
         }
     }
     var source: Feed {
-        feed == .home && !personalized ? .explore : feed
+        guard feed == .home else { return feed }
+        if let topic { return ExploreCategory(rawValue:topic)?.feed ?? .search(topic) }
+        return personalized ? .home : .explore
     }
     var flowActive:Bool { flowNeuro && !library.privateMode && (source == .home || source == .shorts) }
     var forYou:Bool { account.connected && personalized && ((source == .home && !library.privateMode) || source == .shorts) }
@@ -386,7 +400,8 @@ struct Browsing: View {
         let mode = HomeMode.active(homeMode,feed:source,connected:account.connected,paused:library.privateMode,personalized:personalized)
         // A background history import changes feedID. Keep an open Shorts
         // continuation attached to the signed-in session through that update.
-        let identity = source == .shorts ? account.sessionID : account.feedID
+        // YouTube orders its own Home, so it doesn't need a second fetch either.
+        let identity = source == .shorts || mode == .youtube ? account.sessionID : account.feedID
         return FeedKey(session:account.sessionID,feed:source,account:forYou ? identity : nil,
                        flow:flowActive,discover:discovery,homeMode:mode,
                        homeProfile:mode?.usesYouTube == true ? account.homeSession.identifier : nil)
@@ -411,13 +426,8 @@ struct Browsing: View {
         let rows = visible
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 20) {
-                if feed == .home || (feed == .shorts && account.connected) {
-                    Picker("Feed",selection:$personalized) {
-                        Text("For You").tag(true)
-                        Text("Explore").tag(false)
-                    }.pickerStyle(.segmented)
-                }
-                if feed == .home {
+                if feed == .home || (feed == .shorts && account.connected) { chips }
+                if feed == .home && topic == nil {
                     if !personalized { ExploreGrid(suggested:suggestedTopics) }
                     let ongoing = library.continuing
                     if showContinue && !ongoing.isEmpty && !library.privateMode {
@@ -468,7 +478,12 @@ struct Browsing: View {
                 } else {
                     feedBlocks(rows)
                 }
-                if busy { ProgressView().frame(maxWidth:.infinity) }
+                if busy {
+                    if rows.isEmpty && feed != .shorts {
+                        FeedSkeleton(edgeToEdge:widthClass == .compact)
+                            .padding(.horizontal,widthClass == .compact ? -16 : 0)
+                    } else { ProgressView().frame(maxWidth:.infinity) }
+                }
                 else if let message {
                     VStack(spacing: 12) {
                         Text(message).font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.center)
@@ -503,7 +518,7 @@ struct Browsing: View {
             }
         }
         .onChange(of:library.privateMode) { _,_ in privateDismissals = ShelfDismissals(); undoShelf = nil }
-        .contentMargins(.top,feed == .home ? 60 : 0,for:.scrollContent)
+        .contentMargins(.top,feed == .home ? 56 : 0,for:.scrollContent)
         .scrollPosition($position)
         .onChange(of:personalized) { _,_ in
             if feed == .home {
@@ -512,7 +527,13 @@ struct Browsing: View {
                 position.scrollTo(edge:.top)
             }
         }
+        .onChange(of:topic) { _,_ in
+            scroll = HomeScroll()
+            headerVisibility?(true)
+            position.scrollTo(edge:.top)
+        }
         .onChange(of:homeReturn) { _,_ in
+            topic = nil
             scroll = HomeScroll()
             headerVisibility?(true)
             position.scrollTo(edge:.top)
@@ -551,7 +572,8 @@ struct Browsing: View {
                 ZStack { Color.black.ignoresSafeArea(); ProgressView().tint(.white) }
             }
         }
-        .onChange(of:key) { _,_ in undoShelf = nil; discoveryTask?.cancel(); shortMetadataTask?.cancel() }
+        .onChange(of:key) { _,_ in undoShelf = nil; held = nil; discoveryTask?.cancel(); shortMetadataTask?.cancel() }
+        .overlay(alignment:.top) { newVideos }
         .onChange(of:feed) { _,_ in if channelHeader != nil { position.scrollTo(edge:.top) } }
         .modifier(PreviewSelection(rows:rows,visibility:visibility,preview:preview,enabled:allowPreviews && !busy))
         .onDisappear {
@@ -560,7 +582,7 @@ struct Browsing: View {
             preview.stop()
         }
         .task(id:key) {
-            if loadedKey != key || visible.isEmpty { await load() }
+            if loadedKey != key || visible.isEmpty || stale { await load() }
         }
         .refreshable {
             let task = Task { await load() }
@@ -568,7 +590,41 @@ struct Browsing: View {
         }
     }
 
+    @ViewBuilder private var newVideos:some View {
+        if held != nil {
+            Button("New videos",systemImage:"arrow.up") { showHeld() }
+                .font(.subheadline.weight(.semibold)).buttonStyle(.glassProminent)
+                .padding(.top,feed == .home ? 62 : 8)
+        }
+    }
+
+    private var chips:some View {
+        ScrollView(.horizontal) {
+            HStack(spacing:8) {
+                if feed == .home {
+                    Chip(title:"Explore",icon:"safari",selected:topic == nil && !personalized) {
+                        topic = nil; personalized = false
+                    }.accessibilityIdentifier("chip-explore")
+                    Chip(title:"All",selected:topic == nil && personalized) {
+                        topic = nil; personalized = true
+                    }.accessibilityIdentifier("chip-all")
+                    ForEach(ExploreCategory.allCases.map(\.rawValue) + suggestedTopics,id:\.self) { name in
+                        Chip(title:name,selected:topic == name) { topic = name }
+                            .accessibilityIdentifier("chip-" + name.lowercased())
+                    }
+                } else {
+                    Chip(title:"For You",selected:personalized) { personalized = true }
+                    Chip(title:"Explore",selected:!personalized) { personalized = false }
+                }
+            }.padding(.horizontal,12)
+        }
+        .scrollIndicators(.hidden)
+        .modifier(FeedScrollFeedback(horizontal:true))
+        .padding(.horizontal,-16)
+    }
+
     @ViewBuilder private func feedBlocks(_ rows:[Clip]) -> some View {
+        let edge = widthClass == .compact
         let shelves = feed == .home ? page.homeShelves : []
         let blocks = shelves.isEmpty ? [HomeShelf.Block(shelf:nil,clips:rows)] : HomeShelf.layout(rows,shelves:shelves)
         let tail = blocks.last?.id ?? ""
@@ -579,16 +635,16 @@ struct Browsing: View {
             } else {
                 LazyVGrid(columns:[GridItem(.adaptive(minimum:310),spacing:18,alignment:.top)],spacing:22) {
                     ForEach(Array(block.clips.enumerated()),id:\.element.id) { index,clip in
-                        VideoCard(clip:clip,preview:feed == .home ? preview : nil,visibility:feed == .home ? { shown in
+                        VideoCard(clip:clip,edgeToEdge:edge,preview:feed == .home ? preview : nil,visibility:feed == .home ? { shown in
                             if shown { visibility.ids.insert(clip.id) } else { visibility.ids.remove(clip.id) }
                         } : nil)
                         .modifier(FeedImpression(enabled:source == .home && !library.privateMode) { impression(clip) })
                         .onAppear {
-                            if block.id == tail,rows.count >= 4,index >= block.clips.count-3 { loadTail() }
+                            if block.id == tail,rows.count >= 4,index >= block.clips.count-8 { loadTail() }
                         }
                         .onDisappear { if feed == .home { visibility.ids.remove(clip.id) } }
                     }
-                }
+                }.padding(.horizontal,edge ? -16 : 0)
             }
         }
     }
@@ -658,7 +714,7 @@ struct Browsing: View {
         let known = more ? Set(page.clips.map(\.id)) : []
         let now = Date()
         let recommended = channelHeader?.tab == .recommended
-        let homeRanking = feed == .home || recommended ? HomeRanking(refresh:more ? 0 : refreshSeed) : nil
+        let homeRanking = (feed == .home && topic == nil) || recommended ? HomeRanking(refresh:more ? 0 : refreshSeed) : nil
         let watched = history, hidden = library.data.hidden.union(library.membersOnly)
         let disliked = library.data.disliked ?? [], ratings = account.ratings, filterRatings = usesRatingFilter
         let excludeShorts = source == .explore && !exploreIncludeShorts
@@ -754,6 +810,48 @@ struct Browsing: View {
         return FlowResult(page:ranked,plan:plan,shorts:shorts,depth:depth)
     }
 
+    private func cacheOwner(_ requested:FeedKey) -> String? {
+        guard requested.feed == .home,!library.privateMode,!TubaApp.testing else { return nil }
+        var owner = "local"
+        if account.connected {
+            guard let channel = UserDefaults.standard.string(forKey:"youtubeHistoryOwner") else { return nil }
+            owner = channel
+        }
+        return [owner,requested.homeMode?.rawValue ?? "",requested.homeProfile?.uuidString ?? ""].joined(separator:"|")
+    }
+
+    private func prefetchArtwork(_ clips:[Clip]) {
+        guard !TubaApp.testing else { return }
+        let urls = clips.filter { Clip.valid($0.id) }.prefix(10).compactMap(\.thumbnail)
+        Task.detached(priority:.utility) {
+            await withTaskGroup(of:Void.self) { group in
+                for url in urls { group.addTask { _ = await ArtworkCache.shared.image(for:url,size:.thumbnail) } }
+            }
+        }
+    }
+
+    /// History restoring from iCloud can take seconds. Don't hold the feed for it:
+    /// watched videos are filtered again whenever the index changes.
+    private func briefHistoryWait() async {
+        guard let restore = account.historyRestore else { return }
+        let finished = AsyncStream<Void> { continuation in
+            Task { await restore.value; continuation.finish() }
+            Task { try? await Task.sleep(for:.milliseconds(400)); continuation.finish() }
+        }
+        for await _ in finished {}
+    }
+
+    private func showHeld() {
+        guard let next = held else { return }
+        held = nil
+        guard window.commit(next,more:false,hasVisibleRows:!visible.isEmpty) else { return }
+        if flowActive,let recommendation = next.recommendation { library.flow.commit(recommendation) }
+        homeImpressions.removeAll()
+        scroll = HomeScroll()
+        headerVisibility?(true)
+        position.scrollTo(edge:.top)
+    }
+
     func load(more:Bool = false,returnToTop:Bool = false) async {
         let id = UUID()
         let requested = key
@@ -781,6 +879,16 @@ struct Browsing: View {
         if !more && page.clips.isEmpty && request == .home && !account.connected && !flowActive && !library.privateMode {
             window = FeedWindow(page:Page(clips:library.data.home))
             loadedKey = requested
+        }
+        if !more { held = nil }
+        if !more && page.clips.isEmpty,let owner = cacheOwner(requested) {
+            let cached = await FeedCache.read(owner:owner)
+            guard !Task.isCancelled,id == requestID,requested == key else { return }
+            if !cached.isEmpty {
+                window = FeedWindow(page:Page(clips:cached))
+                loadedKey = requested
+                stale = true
+            }
         }
         // A cold iCloud history restore can poll for five seconds. Shorts already
         // recheck the latest watch index before committing and displaying rows.
@@ -824,7 +932,7 @@ struct Browsing: View {
                 relatedTask?.cancel()
             }
             if personal && request == .home {
-                await account.historyRestore?.value
+                await briefHistoryWait()
                 guard !Task.isCancelled,id == requestID,requested == key else { return }
             }
             // A video may have started playing while the network request was in flight.
@@ -856,6 +964,17 @@ struct Browsing: View {
                 result.recommendation?.page.sources = sources
             }
             let hasRows = !previousRows.isEmpty
+            if let owner = cacheOwner(requested),!more,!result.page.clips.isEmpty {
+                FeedCache.write(result.page.clips,owner:owner)
+            }
+            // Don't swap the rows out from under someone who is reading them.
+            if request == .home && !more && !returnToTop && hasRows && !result.page.clips.isEmpty && scroll.offset > 300 {
+                held = result
+                loadedKey = requested
+                stale = false
+                prefetchArtwork(result.page.clips)
+                return
+            }
             guard window.commit(result,more:more,hasVisibleRows:hasRows) else {
                 message = "No new videos found. Your current feed is still available."
                 return
@@ -863,6 +982,8 @@ struct Browsing: View {
             if flowActive,let recommendation = result.recommendation { library.flow.commit(recommendation) }
             if !more { homeImpressions.removeAll() }
             loadedKey = requested
+            stale = false
+            if request != .shorts { prefetchArtwork(more ? Array(page.clips.suffix(result.page.clips.count)) : result.page.clips) }
             if request == .shorts && !more && result.youtubeHome {
                 enrichLinkedShortsIfNeeded(result.page.clips,requested:requested)
             }
@@ -892,6 +1013,7 @@ struct Browsing: View {
                 let prefix = page.clips.isEmpty ? "Movie" : "Refreshed"
                 return FeedWindow(page:Page(clips:(0..<20).map { Clip(id:"\(prefix)-\($0)",title:"\(prefix) \($0)",channel:"Tuba") }))
             }
+            if ScreenshotFixtures.enabled { return FeedWindow(page:Page(clips:ScreenshotFixtures.clips)) }
             let publicVideo = args.contains("-public-video")
             return FeedWindow(page:Page(clips:[publicVideo ? Clip(id:"jNQXAC9IVRw",title:"Me at the zoo",channel:"jawed") :
                 Clip(id:"fixture",title:"The art of sound",channel:"Tuba",length:"3:12")]))

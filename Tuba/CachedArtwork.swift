@@ -24,12 +24,23 @@ actor ArtworkCache {
         var listeners:Set<UUID>
     }
 
-    private let images: NSCache<NSString,UIImage> = {
+    // NSCache is thread safe, which lets views read hits without waiting for the actor.
+    private nonisolated(unsafe) let images: NSCache<NSString,UIImage> = {
         let cache = NSCache<NSString,UIImage>()
-        cache.countLimit = 128
-        cache.totalCostLimit = 24 * 1024 * 1024
+        cache.countLimit = 256
+        cache.totalCostLimit = 96 * 1024 * 1024
         return cache
     }()
+    private let network:URLSession = {
+        let configuration = URLSessionConfiguration.default
+        configuration.urlCache = URLCache(memoryCapacity:8 * 1024 * 1024,diskCapacity:200 * 1024 * 1024,
+                                          directory:URL.cachesDirectory.appending(path:"artwork"))
+        return URLSession(configuration:configuration)
+    }()
+
+    nonisolated func cached(_ url:URL,size:Size) -> UIImage? {
+        images.object(forKey:Key(url:url,size:size).cacheKey)
+    }
     private var requests:[Key:Request] = [:]
 
     // Each actor runs one synchronous ImageIO decode at a time.
@@ -75,7 +86,7 @@ actor ArtworkCache {
         } else {
             let maxPixels = size.rawValue
             task = Task {
-                guard let (data,response) = try? await URLSession.shared.data(from:url),
+                guard let (data,response) = try? await network.data(from:url),
                       (response as? HTTPURLResponse)?.statusCode == 200 else { return nil }
                 guard !Task.isCancelled else { return nil }
                 let decoder = decoders[nextDecoder]
@@ -135,6 +146,9 @@ struct CachedArtwork<Placeholder:View>: View {
         Group {
             if let loaded, loaded.url == url, loaded.size == size {
                 Image(uiImage:loaded.image).resizable().aspectRatio(contentMode:mode)
+            } else if let url, let image = ArtworkCache.shared.cached(url,size:size) {
+                // Already decoded: draw it in this frame instead of flashing a placeholder.
+                Image(uiImage:image).resizable().aspectRatio(contentMode:mode)
             } else {
                 placeholder()
             }

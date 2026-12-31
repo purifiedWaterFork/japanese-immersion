@@ -5,6 +5,8 @@ MODE="${1:-all}"
 
 ensure_project() {
   bash vendor/whisper/build_ios.sh
+  bash vendor/vad/fetch.sh
+  bash vendor/kitsune/fetch.sh
   if [[ ! -d Tuba.xcodeproj ]]; then
     mkdir -p build Generated
     xcodegen generate
@@ -16,8 +18,8 @@ ensure_project() {
 DEVICE=$(xcrun simctl list -j devices available | python3 -c '
 import json, sys
 devices=json.load(sys.stdin)["devices"]
-print(next(d["udid"] for k,v in devices.items() if "iOS-26-" in k for d in v if d["name"].startswith("iPhone")))
-')
+print(next(d["udid"] for k,v in devices.items() if "iOS-26-" in k for d in v if d["name"].startswith(sys.argv[1])))
+' "${DEVICE_KIND:-iPhone}")
 
 if [[ "$MODE" == service ]]; then
   set +e
@@ -43,6 +45,9 @@ TEST_ARGS=()
 case "$MODE" in
   unit)
     TEST_ARGS=(-only-testing:TubaTests -skip-testing:TubaTests/ServiceTests)
+    ;;
+  screenshots)
+    TEST_ARGS=(-only-testing:TubaUITests/ScreenshotTests)
     ;;
   ui)
     SHARD="${2:-1}"

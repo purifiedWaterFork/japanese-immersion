@@ -36,7 +36,7 @@ struct AccountView: View {
                         if !account.canWrite {
                             Button("Enable YouTube actions") { authorize() }
                                 .disabled(account.busy)
-                            Text("Sign in again to like videos, subscribe and post comments or replies on YouTube.").font(.footnote)
+                            Text("Sign in again to like videos, edit playlists, subscribe and post comments or replies on YouTube.").font(.footnote)
                         } else {
                             Label("YouTube actions enabled",systemImage:"checkmark.circle").font(.footnote)
                         }
@@ -51,7 +51,7 @@ struct AccountView: View {
                     }
                 } else {
                     Section {
-                        Text("Personalize Home and Shorts with your subscriptions and liked channels. Allow Tuba to post comments and replies, rate videos and manage subscriptions when you tap those controls. Playback stays signed out.")
+                        Text("Personalize Home and Shorts with your subscriptions and liked channels. Allow Tuba to post comments and replies, rate videos and manage subscriptions and playlists when you tap those controls. Playback stays signed out.")
                             .font(.callout)
                         TextField("iOS OAuth client ID",text:$input)
                             .textInputAutocapitalization(.never).autocorrectionDisabled()
@@ -103,7 +103,7 @@ struct AccountView: View {
             }
             ForEach(entries) { item in
                 if let id = item.snippet.resourceId?.channelId { channelLink(item.snippet.title,id:id) }
-                else if let url = item.destination(key) { Link(item.snippet.title,destination:url) }
+                else if key == "playlists" { NavigationLink(item.snippet.title) { PlaylistView(playlist:item) } }
             }
             if account.next[key] != nil {
                 Button("Load more") { Task { await account.refresh(more:key) } }.disabled(account.busy)

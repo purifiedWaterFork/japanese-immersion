@@ -147,7 +147,7 @@ struct ColorSettings: View {
         switch rowTheme {
         case "Light": 0xFFFFFF
         case "OLED Black": 0x000000
-        default: 0x1C1C1E
+        default: Palette.youtubeDark
         }
     }
 
@@ -306,9 +306,11 @@ private struct OLEDCanvas: ViewModifier {
     @AppStorage("theme") private var theme = "Dark"
     @AppStorage("backgroundRGB") private var backgroundRGB = Palette.unset
     let list: Bool
+    @Environment(\.colorScheme) private var scheme
 
     func body(content: Content) -> some View {
         let effective = Palette.effectiveBackgroundRGB(theme: theme, backgroundRGB: backgroundRGB)
+            ?? (scheme == .dark ? Palette.youtubeDark : nil)
         content
             .scrollContentBackground(list && effective != nil ? .hidden : .automatic)
             .background {

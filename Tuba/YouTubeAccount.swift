@@ -290,6 +290,7 @@ final class YouTubeAccount {
         catch { message = error.localizedDescription }
     }
     private func resetSession() {
+        FeedCache.clear()
         homeSession.disconnect()
         sessionID = UUID()
         UserDefaults.standard.removeObject(forKey:"youtubeHistoryOwner")

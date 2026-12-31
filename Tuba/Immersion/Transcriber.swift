@@ -32,8 +32,60 @@ final class Transcriber: @unchecked Sendable {
     private let queue = DispatchQueue(label: "immersion.whisper", qos: .userInitiated)
     private var context: OpaquePointer?
     private var loaded: URL?
+    private var detector: OpaquePointer?
 
-    deinit { if let context { whisper_free(context) } }
+    deinit {
+        if let context { whisper_free(context) }
+        if let detector { whisper_vad_free(detector) }
+    }
+
+    /// Loads the model ahead of the first chunk, while audio is still downloading.
+    func preload(_ model: URL) {
+        queue.async { try? self.load(model) }
+    }
+
+    /// Stretches of speech in seconds, or nil if the detector is unavailable.
+    func speech(in samples: [Float]) async -> [Coverage.Span]? {
+        await withCheckedContinuation { continuation in
+            queue.async { continuation.resume(returning: self.detect(samples)) }
+        }
+    }
+
+    private func detect(_ samples: [Float]) -> [Coverage.Span]? {
+        if detector == nil, let path = Bundle.main.path(forResource: "ggml-silero", ofType: "bin") {
+            var settings = whisper_vad_default_context_params()
+            settings.use_gpu = false
+            detector = whisper_vad_init_from_file_with_params(path, settings)
+        }
+        guard let detector else { return nil }
+        var parameters = whisper_vad_default_params()
+        parameters.threshold = 0.45
+        parameters.min_speech_duration_ms = 200
+        parameters.min_silence_duration_ms = 300
+        parameters.max_speech_duration_s = 12
+        parameters.speech_pad_ms = 200
+        let found = samples.withUnsafeBufferPointer {
+            whisper_vad_segments_from_samples(detector, parameters, $0.baseAddress, Int32($0.count))
+        }
+        guard let found else { return nil }
+        defer { whisper_vad_free_segments(found) }
+        return (0..<whisper_vad_segments_n_segments(found)).map {
+            // The detector reports hundredths of a second.
+            Coverage.Span(start: Double(whisper_vad_segments_get_segment_t0(found, $0)) / 100,
+                          end: Double(whisper_vad_segments_get_segment_t1(found, $0)) / 100)
+        }
+    }
+
+    private func load(_ model: URL) throws {
+        if loaded == model, context != nil { return }
+        if let context { whisper_free(context) }
+        var settings = whisper_context_default_params()
+        settings.use_gpu = true
+        settings.flash_attn = true
+        context = whisper_init_from_file_with_params(model.path, settings)
+        loaded = context == nil ? nil : model
+        if context == nil { throw TranscriberError.load }
+    }
 
     func unload() {
         queue.async {
@@ -53,14 +105,7 @@ final class Transcriber: @unchecked Sendable {
 
     private func run(_ samples: [Float], model: URL, abort: AbortFlag) throws -> [TranscribedSegment] {
         if abort.isSet { throw CancellationError() }
-        if loaded != model {
-            if let context { whisper_free(context) }
-            var settings = whisper_context_default_params()
-            settings.use_gpu = true
-            settings.flash_attn = true
-            context = whisper_init_from_file_with_params(model.path, settings)
-            loaded = context == nil ? nil : model
-        }
+        try load(model)
         guard let context else { throw TranscriberError.load }
 
         var parameters = whisper_full_default_params(WHISPER_SAMPLING_GREEDY)
@@ -71,6 +116,8 @@ final class Transcriber: @unchecked Sendable {
         parameters.translate = false
         parameters.no_context = true
         parameters.suppress_blank = true
+        parameters.suppress_nst = true
+        parameters.greedy.best_of = 1
         parameters.n_threads = Int32(max(2, min(4, ProcessInfo.processInfo.activeProcessorCount - 2)))
         parameters.abort_callback = { pointer in
             guard let pointer else { return false }

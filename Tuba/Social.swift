@@ -201,14 +201,21 @@ struct ChannelButton: View {
         let active = remote ? !(account.memberships[id] ?? "").isEmpty :
             library.data.follows.contains { $0.channelID == id }
         if !id.isEmpty && (!remote || account.channel?.id != id) {
-            Button(remote ? (active ? "Subscribed" : "Subscribe") : (active ? "Following" : "Follow")) {
+            Button {
                 TubaHaptic.buttons.play()
                 if !remote { library.toggle(clip,in:\.follows) }
                 else if active { confirm = true }
                 else { update(false) }
+            } label: {
+                Text(remote ? (active ? "Subscribed" : "Subscribe") : (active ? "Following" : "Follow"))
+                    .font(.subheadline.weight(.semibold)).lineLimit(1)
+                    .padding(.horizontal,14).frame(minHeight:36)
+                    .foregroundStyle(active ? Color.primary : Color(.systemBackground))
+                    .background(active ? Color.primary.opacity(0.12) : Color.primary,in:Capsule())
+                    .contentShape(Capsule())
             }
             .disabled(account.pending.contains("subscription:" + id))
-            .font(.subheadline.weight(.semibold)).buttonStyle(.glass)
+            .buttonStyle(.plain)
             .accessibilityHint(remote ? "Updates YouTube subscriptions" : "Updates Following on this device")
             .confirmationDialog("Unsubscribe from \(clip.channel) on YouTube?",isPresented:$confirm) {
                 Button("Unsubscribe",role:.destructive) { update(true) }

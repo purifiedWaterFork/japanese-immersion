@@ -35,3 +35,10 @@ The dictionary popup, dictionary management, audio sources and AnkiMobile integr
 
 [whisper.cpp](https://github.com/ggml-org/whisper.cpp) · MIT license. Built from a pinned release with a [small vocabulary patch](vendor/whisper/patch.py).
 
+## Kitsune
+
+[Kitsune p0.05b](https://huggingface.co/subthx/kitsune-onnx) speech model, used for subtitle timing. Licensed [CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/): non-commercial use only, with attribution. It is downloaded at build time and included in built apps. The timing method follows [SubThx](https://github.com/Kellenok/SubThx).
+
+## ONNX Runtime and Silero VAD
+
+[ONNX Runtime](https://github.com/microsoft/onnxruntime) (MIT) runs Kitsune. [Silero VAD](https://github.com/snakers4/silero-vad) (MIT) detects speech.

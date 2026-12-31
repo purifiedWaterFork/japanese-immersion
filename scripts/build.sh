@@ -4,6 +4,8 @@ mkdir -p build dist Generated
 version="$(python3 scripts/build_version.py)"
 echo "Building Tuba $version (build ${GITHUB_RUN_NUMBER:-1})"
 bash vendor/whisper/build_ios.sh
+bash vendor/vad/fetch.sh
+bash vendor/kitsune/fetch.sh
 xcodegen generate
 mkdir -p Tuba.xcodeproj/project.xcworkspace/xcshareddata/swiftpm
 cp Package.resolved Tuba.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/

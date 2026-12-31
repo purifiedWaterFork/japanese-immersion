@@ -27,8 +27,12 @@ final class YouTubeHomeSession {
     func stopReading(cancelReports: Bool = false) {
         syncTask?.cancel()
         syncTask = nil
-        for browser in readers.values { browser.stop() }
-        readers.removeAll()
+        // A finished page costs little and makes the next refresh and continuation
+        // immediate, so only drop it for memory, privacy or account changes.
+        for (surface, browser) in readers where cancelReports || browser.view.isLoading {
+            browser.stop()
+            readers[surface] = nil
+        }
         if cancelReports {
             reportTask?.cancel()
             reportTask = nil
@@ -54,6 +58,8 @@ final class YouTubeHomeSession {
         let expected = channel ?? UserDefaults.standard.string(forKey: "youtubeHistoryOwner")
         syncTask = Task { [weak self, weak library] in
             defer { self?.syncTask = nil }
+            // Let the Home feed load first. Both need a YouTube page.
+            if !force { do { try await Task.sleep(for: .seconds(4)) } catch { return } }
             guard let self, let library else { return }
             do {
                 let entries = try await self.watchHistory(profile: profile, channel: expected)
@@ -196,8 +202,9 @@ final class YouTubeHomeSession {
             try Task.checkCancellation()
             guard identifier == profile else { throw CancellationError() }
             let browser: HomeBrowser
-            let reused = attempt == 0 && (token != nil || surface == .shorts || surface == .shortShelves)
-                && (readers[surface].map { $0.id == profile && $0.isReusable } ?? false)
+            let reused = attempt == 0
+                && (readers[surface].map { $0.id == profile && $0.isReusable
+                    && (token != nil || surface != .home || $0.isRecent) } ?? false)
             if reused, let reader = readers[surface] {
                 browser = reader
             } else {
@@ -207,8 +214,12 @@ final class YouTubeHomeSession {
                 browser.openHome()
             }
             do {
-                let data = try await browser.homeData(channel: expected, after: token, shorts: surface == .shorts, firstShortOnly: firstShortOnly)
+                // A page that already delivered its feed asks YouTube for a new one.
+                let data = try await browser.homeData(channel: expected, after: token, shorts: surface == .shorts,
+                                                      firstShortOnly: firstShortOnly,
+                                                      fresh: reused && token == nil && surface == .home && browser.served)
                 guard identifier == profile, readers[surface] === browser else { throw CancellationError() }
+                browser.served = true
                 return try await Task.detached(priority: .userInitiated) {
                     try InnerTubeHome.parse(data, previous: token, surface: surface)
                 }.value
@@ -220,7 +231,8 @@ final class YouTubeHomeSession {
                     browser.stop()
                     readers[surface] = nil
                 }
-                let canRetry = (surface != .shorts || reused) && attempt == 0 && InnerTubeHome.shouldRetry(error)
+                let canRetry = attempt == 0 && (((surface != .shorts || reused) && InnerTubeHome.shouldRetry(error))
+                    || (reused && token == nil && surface == .home))
                 guard canRetry else { throw error }
                 try await Task.sleep(for: .milliseconds(350))
             }
@@ -241,6 +253,12 @@ private final class HomeBrowser: NSObject, WKNavigationDelegate, WKUIDelegate {
     @ObservationIgnored private var reloadedURLs = [ObjectIdentifier: Set<URL>]()
     @ObservationIgnored private var provisionalFailure: Error?
     @ObservationIgnored private var processTerminated = false
+    @ObservationIgnored private var openedAt = Date.distantPast
+    @ObservationIgnored private var stopped = false
+    @ObservationIgnored var served = false
+    private static var blockRules: WKContentRuleList?
+
+    var isRecent: Bool { Date().timeIntervalSince(openedAt) < 1800 }
 
     var isReusable: Bool {
         !processTerminated && provisionalFailure == nil && view.url?.path == "/"
@@ -270,11 +288,33 @@ private final class HomeBrowser: NSObject, WKNavigationDelegate, WKUIDelegate {
         navigationError = nil
         provisionalFailure = nil
         processTerminated = false
+        openedAt = Date()
+        served = false
+        stopped = false
+        // Background readers only need the document and its data.
+        if !interactive && Self.blockRules == nil {
+            Task { [weak self] in
+                let rules = try? await WKContentRuleListStore.default().compileContentRuleList(
+                    forIdentifier: "immersion.home-reader",
+                    encodedContentRuleList: #"[{"trigger":{"url-filter":".*","resource-type":["image","media","font","style-sheet"]},"action":{"type":"block"}}]"#)
+                Self.blockRules = rules
+                self?.loadHome()
+            }
+        } else {
+            loadHome()
+        }
+    }
+
+    private func loadHome() {
+        guard !stopped else { return }
+        if !interactive, let rules = Self.blockRules {
+            view.configuration.userContentController.add(rules)
+        }
         let url = URL(string: "https://www.youtube.com/")!
         let key = ObjectIdentifier(view)
         reloadedURLs[key] = nil
         manualLoads[key] = url
-        view.load(URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15))
+        view.load(URLRequest(url: url, cachePolicy: .useProtocolCachePolicy, timeoutInterval: 15))
     }
 
     func closePopup() {
@@ -290,6 +330,7 @@ private final class HomeBrowser: NSObject, WKNavigationDelegate, WKUIDelegate {
     }
 
     func stop() {
+        stopped = true
         if let popup {
             let key = ObjectIdentifier(popup)
             manualLoads[key] = nil
@@ -456,7 +497,7 @@ private final class HomeBrowser: NSObject, WKNavigationDelegate, WKUIDelegate {
         if (s3) parts.push(`SAPISID3PHASH ${await sign(s3)}`);
         return parts.join(' ');
     };
-    let forceBrowse = shorts || Boolean(browseId);
+    let forceBrowse = shorts || fresh || Boolean(browseId);
     let data = forceBrowse ? null : window.ytInitialData;
     if (!cursor && !forceBrowse && !hasFeed(data) && document.readyState !== 'complete') return 'pending';
     if (cursor || forceBrowse || !hasFeed(data)) {
@@ -841,8 +882,9 @@ private final class HomeBrowser: NSObject, WKNavigationDelegate, WKUIDelegate {
         return Data(value.utf8)
     }
 
-    func homeData(channel: String?, after token: String?, shorts: Bool = false, firstShortOnly: Bool = false) async throws -> Data {
-        try await browseData(channel: channel, after: token, browseID: "", shorts: shorts, firstShortOnly: firstShortOnly)
+    func homeData(channel: String?, after token: String?, shorts: Bool = false, firstShortOnly: Bool = false,
+                  fresh: Bool = false) async throws -> Data {
+        try await browseData(channel: channel, after: token, browseID: "", shorts: shorts, firstShortOnly: firstShortOnly, fresh: fresh)
     }
 
     func historyData(channel: String?) async throws -> Data {
@@ -864,10 +906,11 @@ private final class HomeBrowser: NSObject, WKNavigationDelegate, WKUIDelegate {
         _ = try await executePageScript(Self.reportWatchScript, arguments: args)
     }
 
-    private func browseData(channel: String?, after token: String?, browseID: String, shorts: Bool = false, firstShortOnly: Bool = false) async throws -> Data {
+    private func browseData(channel: String?, after token: String?, browseID: String, shorts: Bool = false,
+                            firstShortOnly: Bool = false, fresh: Bool = false) async throws -> Data {
         let value = try await executePageScript(
             Self.readHome,
-            arguments: ["cursor": token ?? "", "expected": channel ?? "", "browseId": browseID, "shorts": shorts, "firstShortOnly": firstShortOnly]
+            arguments: ["cursor": token ?? "", "expected": channel ?? "", "browseId": browseID, "shorts": shorts, "firstShortOnly": firstShortOnly, "fresh": fresh]
         )
         return Data(value.utf8)
     }
@@ -885,7 +928,7 @@ private final class HomeBrowser: NSObject, WKNavigationDelegate, WKUIDelegate {
             if let failure = provisionalFailure {
                 throw failure
             }
-            if view.url?.path == "/" && (!view.isLoading || view.estimatedProgress >= 0.5) {
+            if view.url?.path == "/" && (!view.isLoading || view.estimatedProgress >= 0.3) {
                 let value: String
                 do {
                     value = try await withCheckedThrowingContinuation { continuation in
@@ -931,7 +974,7 @@ private final class HomeBrowser: NSObject, WKNavigationDelegate, WKUIDelegate {
                 wrongPageCount += 1
                 if wrongPageCount >= 3 { throw HomeConnectionError.signIn }
             }
-            try await Task.sleep(for: .milliseconds(200))
+            try await Task.sleep(for: .milliseconds(80))
         }
         throw URLError(.timedOut)
     }
