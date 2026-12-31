@@ -1,0 +1,76 @@
+name: Build IPA
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['**.md', 'docs/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+concurrency:
+  group: ios-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+  XCODEGEN_VERSION: 2.44.1
+
+jobs:
+  unit-tests:
+    name: Unit tests
+    # Run by hand: simulator builds use a lot of macOS minutes.
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Install XcodeGen
+        run: |
+          curl -fsSL --retry 3 "https://github.com/yonaskolb/XcodeGen/releases/download/${XCODEGEN_VERSION}/xcodegen.zip" -o "$RUNNER_TEMP/xcodegen.zip"
+          unzip -q "$RUNNER_TEMP/xcodegen.zip" -d "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/xcodegen/bin" >> "$GITHUB_PATH"
+      - run: bash scripts/test.sh unit
+
+  build:
+    name: Build unsigned IPA
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: |
+            ~/.cache/xcodegen
+            build/SourcePackages
+            Frameworks
+          key: ${{ runner.os }}-deps-${{ env.XCODEGEN_VERSION }}-${{ hashFiles('project.yml', 'vendor/whisper/*') }}
+          restore-keys: |
+            ${{ runner.os }}-deps-
+      - name: Install XcodeGen
+        run: |
+          xcodebuild -version
+          if [[ ! -x "$HOME/.cache/xcodegen/xcodegen/bin/xcodegen" ]]; then
+            mkdir -p "$HOME/.cache/xcodegen"
+            curl -fsSL --retry 3 "https://github.com/yonaskolb/XcodeGen/releases/download/${XCODEGEN_VERSION}/xcodegen.zip" -o "$RUNNER_TEMP/xcodegen.zip"
+            unzip -q "$RUNNER_TEMP/xcodegen.zip" -d "$HOME/.cache/xcodegen"
+          fi
+          echo "$HOME/.cache/xcodegen/xcodegen/bin" >> "$GITHUB_PATH"
+      - name: Build
+        run: bash scripts/build.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: Immerse-${{ github.run_number }}
+          path: dist/*.ipa
+          if-no-files-found: error
+          retention-days: 14
+      - if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: build-log-${{ github.run_number }}
+          path: build/*.log
+          retention-days: 3

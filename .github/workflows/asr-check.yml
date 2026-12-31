@@ -1,0 +1,50 @@
+name: Check ASR model
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['vendor/whisper/**', '.github/workflows/asr-check.yml']
+
+permissions:
+  contents: read
+
+env:
+  MODEL_URL: https://huggingface.co/NeemaShioSe/Whisper-Anime-ggml/resolve/main/whisper-ja-anime-v0.3.bin
+
+jobs:
+  transcribe:
+    name: Transcribe Japanese with the patched whisper.cpp
+    # Linux minutes are ten times cheaper than macOS minutes.
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Install speech synthesizer
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq open-jtalk open-jtalk-mecab-naist-jdic hts-voice-nitech-jp-atr503-m001 ffmpeg
+      - name: Build patched whisper.cpp
+        run: |
+          bash vendor/whisper/fetch.sh build/whisper-src
+          cmake -S build/whisper-src -B build/whisper-host -DCMAKE_BUILD_TYPE=Release
+          cmake --build build/whisper-host -j "$(nproc)" --target whisper-cli whisper-quantize
+      - name: Make a test recording
+        run: |
+          echo '今日はいい天気ですね。一緒に公園へ散歩に行きませんか。' | open_jtalk \
+            -x /var/lib/mecab/dic/open-jtalk/naist-jdic \
+            -m /usr/share/hts-voice/nitech-jp-atr503-m001/nitech_jp_atr503_m001.htsvoice \
+            -ow build/raw.wav
+          ffmpeg -loglevel error -i build/raw.wav -ar 16000 -ac 1 build/test.wav
+      - name: Download, quantize and transcribe
+        run: |
+          curl -fsSL --retry 3 "$MODEL_URL" -o build/model.bin
+          build/whisper-host/bin/whisper-quantize build/model.bin build/model-q5.bin q5_0
+          ls -l build/model.bin build/model-q5.bin
+          for m in build/model.bin build/model-q5.bin; do
+            echo "== $m"
+            build/whisper-host/bin/whisper-cli -m "$m" -l ja -f build/test.wav | tee build/out.txt
+            grep -q '天気' build/out.txt
+            grep -q '散歩' build/out.txt
+          done

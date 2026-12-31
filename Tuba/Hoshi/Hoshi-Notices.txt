@@ -1,0 +1,8 @@
+Dictionary lookup, popup, dictionary management, audio sources and AnkiMobile
+mining are adapted from Hoshi Reader, Copyright (C) 2026 Manhhao and
+contributors, GPL-3.0-or-later (see Hoshi-License.txt).
+https://github.com/Manhhao/Hoshi-Reader
+Modified for this app: book, audiobook, AnkiConnect and AnkiWeb sync features
+were removed; video screenshot, sentence audio and a retry queue were added.
+
+hoshidicts, GPL-3.0: https://github.com/Manhhao/hoshidicts

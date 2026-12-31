@@ -1,0 +1,488 @@
+import SwiftUI
+import AVKit
+
+@MainActor
+final class AppDelegate: NSObject, UIApplicationDelegate {
+    private static var isPortraitLocked = false
+
+    private static var defaultOrientations: UIInterfaceOrientationMask {
+        UIDevice.current.userInterfaceIdiom == .pad ? .all : .allButUpsideDown
+    }
+
+    static var orientationLock: UIInterfaceOrientationMask {
+        isPortraitLocked ? .portrait : defaultOrientations
+    }
+
+    func application(
+        _ application: UIApplication,
+        supportedInterfaceOrientationsFor window: UIWindow?
+    ) -> UIInterfaceOrientationMask {
+        Self.orientationLock
+    }
+
+    static func setPortraitLock(_ locked: Bool) {
+        guard isPortraitLocked != locked else { return }
+        isPortraitLocked = locked
+        for scene in UIApplication.shared.connectedScenes {
+            guard let windowScene = scene as? UIWindowScene else { continue }
+            for window in windowScene.windows {
+                var controller = window.rootViewController
+                while let current = controller {
+                    current.setNeedsUpdateOfSupportedInterfaceOrientations()
+                    controller = current.presentedViewController
+                }
+            }
+            if locked {
+                windowScene.requestGeometryUpdate(.iOS(interfaceOrientations: .portrait)) { _ in }
+            }
+        }
+    }
+}
+
+@main
+struct TubaApp: App {
+    @UIApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
+    @AppStorage("accentRGB") private var accent = Palette.red
+    @State private var account:YouTubeAccount
+    @State private var spotify:SpotifyAccount
+    @State private var player: Playback
+    @State private var cloud: CloudSyncCoordinator
+    @State private var cloudHost: AppCloudHost
+    @State private var immersion: ImmersionController
+    @Environment(\.scenePhase) private var scene
+    static let testing = ProcessInfo.processInfo.arguments.contains("-fixture") || ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+    init() {
+        let account = YouTubeAccount()
+        _account = State(initialValue:account)
+        let spotify = SpotifyAccount(ephemeral: Self.testing)
+        _spotify = State(initialValue:spotify)
+        let library = Library(ephemeral: Self.testing)
+        #if DEBUG && targetEnvironment(simulator)
+        if Self.testing && ProcessInfo.processInfo.arguments.contains("-history") {
+            UserDefaults.standard.set(true,forKey:"showContinue")
+            library.data.remember(Clip(id:"fixture",title:"Resume me"),at:15,duration:90)
+        }
+        #endif
+        let playback = Playback(library:library,account:account)
+        _player = State(initialValue: playback)
+        _immersion = State(initialValue: ImmersionController(playback: playback))
+
+        let cloud = CloudSyncCoordinator(ephemeral: Self.testing)
+        let host = AppCloudHost(account: account, spotify: spotify, library: library, player: playback)
+        cloud.attach(host: host)
+
+        account.onAccountChanged = { [weak cloud] in cloud?.refreshAccountBinding() }
+        spotify.onCredentialChanged = { [weak cloud] in cloud?.markDirty(.credentials) }
+        library.onLibraryChanged = { [weak cloud] in cloud?.markDirty(.library) }
+        library.onHistoryChanged = { [weak cloud] in cloud?.markDirty(.history) }
+        library.onHistoryCleared = { [weak cloud] in cloud?.recordHistoryCleared() }
+        library.flow.onCloudEvent = { [weak cloud] event in cloud?.recordFlowEvent(event) }
+        library.flow.onCloudMutation = { [weak cloud] in cloud?.markDirty(.flowNeuro) }
+        library.flow.onCloudReset = { [weak cloud] in cloud?.recordHistoryCleared() }
+        library.homeQuality.onImpression = { [weak cloud] in
+            // Protect local-only impressions from a stale in-flight snapshot.
+            if let cloud, cloud.busy, cloud.preferences.syncFlowNeuro { cloud.markDirty(.flowNeuro) }
+        }
+        library.homeQuality.onChange = { [weak cloud] in cloud?.markDirty(.flowNeuro) }
+        library.transcriptInsights.onCredentialsChanged = { [weak cloud] in cloud?.markDirty(.credentials) }
+
+        _cloud = State(initialValue: cloud)
+        _cloudHost = State(initialValue: host)
+    }
+    var body: some Scene {
+        WindowGroup {
+            RootView()
+                .environment(player)
+                .environment(player.library)
+                .environment(account)
+                .environment(spotify)
+                .environment(cloud)
+                .environment(immersion)
+                .onChange(of: player.current?.id, initial: true) { _, _ in immersion.videoChanged() }
+                .onOpenURL { url in _ = HoshiIntegration.handle(url) }
+                .tint(Palette.color(accent))
+                .task { await player.library.notifications.loadArchive() }
+                .task(id:account.sessionID) {
+                    if account.connected && account.channel == nil && !account.busy { await account.refresh() }
+                    cloud.refreshAccountBinding()
+                    if scene == .active {
+                        account.homeSession.syncHistoryIfNeeded(into: player.library, channel: account.channel?.id)
+                        spotify.syncIfNeeded(into: player.library.flow, privateMode: player.library.privateMode)
+                    }
+                }
+                .onChange(of: account.channel?.id) { _, channelID in
+                    cloud.refreshAccountBinding()
+                    if scene == .active {
+                        account.homeSession.syncHistoryIfNeeded(into: player.library, channel: channelID)
+                    }
+                }
+                .onChange(of: player.library.privateMode) { _, paused in
+                    if paused {
+                        account.homeSession.stopReading(cancelReports: true)
+                        spotify.stopAutoSync()
+                    }
+                    player.historyModeChanged()
+                    if !paused && scene == .active {
+                        spotify.syncIfNeeded(into: player.library.flow, privateMode: false)
+                    }
+                }
+                .onReceive(NotificationCenter.default.publisher(for:UIApplication.didReceiveMemoryWarningNotification)) { _ in
+                    account.homeSession.stopReading(cancelReports: true)
+                    Task { await ArtworkCache.shared.trim() }
+                }
+                .onChange(of:scene) { _,phase in
+                    if phase == .background { player.enteredBackground() }
+                    if phase == .active {
+                        player.returnedToForeground()
+                        account.refreshClientID()
+                        spotify.refreshClientID()
+                        account.scheduleHistoryRestore()
+                        account.homeSession.syncHistoryIfNeeded(into: player.library, channel: account.channel?.id)
+                        spotify.syncIfNeeded(into: player.library.flow, privateMode: player.library.privateMode)
+                        cloud.handleForeground()
+                    } else {
+                        account.homeSession.stopReading()
+                        spotify.stopAutoSync()
+                        player.endBoost()
+                        player.savePosition()
+                        player.library.flush()
+                        player.library.homeQuality.flush()
+                        Task { await player.library.flow.flush() }
+                        cloud.flushPendingIfPossible()
+                    }
+                }
+        }
+    }
+}
+
+@MainActor
+private final class AppCloudHost: CloudSyncHost {
+    private unowned let account: YouTubeAccount
+    private unowned let spotify: SpotifyAccount
+    private unowned let library: Library
+    private unowned let player: Playback
+
+    init(account: YouTubeAccount, spotify: SpotifyAccount, library: Library, player: Playback) {
+        self.account = account
+        self.spotify = spotify
+        self.library = library
+        self.player = player
+    }
+
+    var currentAccountID: String? { account.channel?.id }
+    var isAccountConnected: Bool { account.connected }
+    var hasDriveScope: Bool { account.hasDriveScope }
+    var isPrivateMode: Bool { library.privateMode }
+    var googleClientID: String { account.client }
+
+    func driveAccessToken() async throws -> String {
+        try await account.driveAccessToken()
+    }
+
+    func notifyDriveScopeRevoked() {
+        account.markDriveScopeRevoked()
+    }
+
+    func snapshotLibrary() -> LibraryData {
+        library.data
+    }
+
+    func applyLibrary(_ data: LibraryData) {
+        library.applyCloudLibrary(data)
+    }
+
+    func snapshotFlow() -> FlowState {
+        library.flow.state
+    }
+
+    func applyFlow(_ state: FlowState) {
+        library.flow.applyCloudState(state)
+    }
+
+    func awaitPendingFlow() async {
+        await library.flow.drain()
+    }
+
+    func snapshotHomeQuality() -> HomeQualityState {
+        library.homeQuality.state
+    }
+
+    func applyHomeQuality(_ state: HomeQualityState) {
+        library.homeQuality.replaceState(state)
+    }
+
+    func readSpotifyClientID() -> String? {
+        spotify.client.isEmpty ? nil : spotify.client
+    }
+
+    func applySpotifyClientID(_ clientID: String) {
+        spotify.setClientIDFromCloud(clientID)
+    }
+
+    func readSpotifyOAuth() -> CloudSpotifyOAuthRecord? {
+        spotify.exportPortableCredential()
+    }
+
+    func applySpotifyOAuth(_ record: CloudSpotifyOAuthRecord) {
+        spotify.applyPortableCredential(record)
+    }
+
+    func readAPIKeys() -> [String: String] {
+        library.transcriptInsights.allStoredKeys()
+    }
+
+    func applyAPIKey(_ value: String?, for account: String) {
+        library.transcriptInsights.applyCloudAPIKey(value, for: account)
+    }
+
+    func refreshPreferencesObservers() {
+        player.autoplay = UserDefaults.standard.bool(forKey: "autoplay")
+        player.skipSponsors = UserDefaults.standard.bool(forKey: "sponsors")
+        player.preferredLanguage = PreferredLanguage.stored()
+        if let raw = UserDefaults.standard.string(forKey: "transcriptProvider"),
+           let provider = TranscriptProvider(rawValue: raw) {
+            library.transcriptInsights.provider = provider
+        }
+        if let dict = UserDefaults.standard.dictionary(forKey: "transcriptEndpoint"),
+           let address = dict["address"] as? String,
+           let model = dict["model"] as? String,
+           let endpoint = try? TranscriptEndpoint(address: address, model: model) {
+            try? library.transcriptInsights.saveEndpoint(endpoint)
+        }
+        library.notifications.reloadFromDefaults()
+    }
+}
+
+enum TubaHaptic:String {
+    case buttons = "haptics.buttons"
+    case scrolling = "haptics.scrolling"
+    case swipes = "haptics.swipes"
+    case chapters = "haptics.chapters"
+
+    static let strengthKey = "haptics.strength"
+    static let defaultStrength = 0.7
+    @MainActor private static let light = UIImpactFeedbackGenerator(style:.light)
+    @MainActor private static let medium = UIImpactFeedbackGenerator(style:.medium)
+    @MainActor private static let heavy = UIImpactFeedbackGenerator(style:.heavy)
+
+    @MainActor func play() {
+        let settings = UserDefaults.standard
+        guard settings.bool(forKey:rawValue) else { return }
+        let strength = settings.object(forKey:Self.strengthKey) as? Double ?? Self.defaultStrength
+        Self.preview(strength,scale:self == .scrolling ? 0.7 : 1)
+    }
+
+    @MainActor static func preview(_ strength:Double,scale:Double = 1) {
+        let intensity = min(1,max(0.2,strength*scale))
+        let generator = intensity < 0.45 ? light : (intensity < 0.8 ? medium : heavy)
+        generator.impactOccurred(intensity:CGFloat(intensity))
+        generator.prepare()
+    }
+}
+
+struct SaveButton: View {
+    @Environment(Library.self) var library
+    let clip: Clip
+    var body: some View {
+        let saved = library.savedIDs.contains(clip.id)
+        Button { TubaHaptic.buttons.play(); library.toggle(clip, in: \.saved) } label: {
+            Label(saved ? "Saved" : "Watch Later", systemImage: saved ? "bookmark.fill" : "bookmark")
+        }
+        .accessibilityIdentifier((saved ? "saved-" : "save-") + clip.id)
+    }
+}
+
+struct RootView: View {
+    @Environment(Playback.self) var p
+    @Environment(Library.self) var library
+    @AppStorage("hideShorts") private var hideShorts = false
+    @AppStorage("theme") private var theme = "Dark"
+    @AppStorage("backgroundRGB") private var backgroundRGB = Palette.unset
+    @State private var tab = 0
+    @State private var homePath = NavigationPath()
+    @State private var showHeader = true
+    @State private var homeReturn = 0
+    @State private var search = false
+    @State private var notifications = false
+    @State private var returnToShortsGallery = false
+    @State private var skipDirectShorts = false
+    @AppStorage("directShorts") private var directShorts = false
+    @State private var settings = false
+    var body: some View {
+        @Bindable var p = p
+        TabView(selection: Binding(get:{ tab },set:{ selected in
+            TubaHaptic.buttons.play()
+            if selected == 0 && tab == 0 {
+                search = false
+                homePath = NavigationPath()
+                showHeader = true
+                homeReturn += 1
+            }
+            tab = selected
+        })) {
+            Tab("Home", systemImage: "house.fill", value: 0) {
+                NavigationStack(path:$homePath) {
+                    Browsing(feed:.home,homeReturn:homeReturn,headerVisibility:{ visible in
+                        if visible != showHeader { withAnimation(.easeOut(duration:0.18)) { showHeader = visible } }
+                    },allowPreviews:tab == 0 && !search && !notifications && !settings && homePath.isEmpty && p.shortSession == nil)
+                        .toolbar(.hidden,for:.navigationBar)
+                        .navigationDestination(isPresented:$search) { SearchView() }
+                        .navigationDestination(for:ExploreDestination.self) { destination in
+                            Group {
+                                if destination.feed == ExploreCategory.music.feed { MusicFeed() }
+                                else { Browsing(feed:destination.feed).navigationTitle(destination.title) }
+                            }.toolbar(.visible,for:.navigationBar)
+                        }
+                        // Overlay keeps the scroll view's safe area fixed as the header hides.
+                        .overlay(alignment:.top) {
+                            if showHeader {
+                                HStack(spacing:10) {
+                                    Spacer()
+                                    Button { TubaHaptic.buttons.play(); notifications = true } label: {
+                                        ZStack(alignment:.topTrailing) {
+                                            homeIcon("Notifications",symbol:"bell")
+                                            if library.notifications.unreadCount > 0 {
+                                                Circle().fill(.red).frame(width:8,height:8).offset(x:-9,y:9)
+                                                    .accessibilityHidden(true)
+                                            }
+                                        }
+                                    }
+                                    .accessibilityIdentifier("home-notifications")
+                                    Button { TubaHaptic.buttons.play(); search = true } label: { homeIcon("Search",symbol:"magnifyingglass") }
+                                    Button { TubaHaptic.buttons.play(); settings = true } label: { homeIcon("Settings",symbol:"gearshape") }
+                                }.buttonStyle(.plain)
+                                .frame(height:56).padding(.horizontal)
+                                .transition(.move(edge:.top).combined(with:.opacity))
+                            }
+                        }
+                }.modifier(LegacyMiniPlayerInset())
+            }
+            if !hideShorts {
+                Tab("Shorts", systemImage: "rectangle.portrait.on.rectangle.portrait.fill", value: 1) {
+                    NavigationStack { Browsing(feed:.shorts,autoPlayShorts:directShorts && tab == 1 && !skipDirectShorts).navigationTitle("Shorts") }.modifier(LegacyMiniPlayerInset())
+                }
+            }
+            Tab("Music", systemImage: "music.note", value: 2) {
+                NavigationStack { MusicFeed() }.modifier(LegacyMiniPlayerInset())
+            }
+            Tab("Library", systemImage: "square.stack.fill", value: 3) {
+                NavigationStack { LibraryView(settings: $settings) }.modifier(LegacyMiniPlayerInset())
+            }
+        }
+        .phoneRotation(p)
+        .tabBarMinimizeBehavior(tab == 0 ? .never : .onScrollDown)
+        .modifier(PlayerAccessory())
+        .fullScreenCover(item:$p.shortSession,onDismiss:{
+            if p.inShorts {
+                p.close()
+                p.inShorts = false
+                search = false
+                homePath = NavigationPath()
+                showHeader = true
+                tab = returnToShortsGallery && !hideShorts ? 1 : 0
+            }
+            returnToShortsGallery = false
+        }) { session in
+            ShortsPlayer(session:session) {
+                returnToShortsGallery = true
+                skipDirectShorts = true
+            }
+        }
+        .sheet(isPresented: $notifications) { NotificationsView() }
+        .sheet(isPresented: $settings) { Preferences() }
+        .fullScreenCover(isPresented: $p.expanded) { WatchView() }
+        .preferredColorScheme(Palette.preferredScheme(theme: theme, backgroundRGB: backgroundRGB))
+        .onChange(of: hideShorts) { _, hidden in if hidden && tab == 1 { tab = 0 } }
+        .onChange(of:tab) { old,new in if old == 1 && new != 1 { skipDirectShorts = false } }
+        .onChange(of:lockPortrait,initial:true) { _,locked in
+            AppDelegate.setPortraitLock(locked)
+        }
+    }
+    private var lockPortrait:Bool {
+        p.shortSession != nil || (p.expanded && p.current?.short == true)
+    }
+    private func homeIcon(_ title:String,symbol:String) -> some View {
+        Label(title,systemImage:symbol).labelStyle(.iconOnly).font(.title3.weight(.semibold))
+            .frame(width:44,height:44).contentShape(Rectangle())
+    }
+}
+
+private struct PlayerAccessory: ViewModifier {
+    @Environment(Playback.self) private var player
+
+    func body(content: Content) -> some View {
+        if #available(iOS 26.2, *) {
+            // Returning EmptyView alone still leaves a glass capsule on iOS.
+            content.tabViewBottomAccessory(isEnabled: player.current != nil) {
+                if let clip = player.current { MiniPlayer(clip: clip).environment(player) }
+            }
+        } else {
+            content
+        }
+    }
+}
+
+// Earlier versions lack the explicit visibility switch. Reserve space inside
+// the active tab only while a player exists, keeping navigation state intact.
+private struct LegacyMiniPlayerInset: ViewModifier {
+    @Environment(Playback.self) private var player
+
+    func body(content: Content) -> some View {
+        if #available(iOS 26.2, *) {
+            content
+        } else {
+            content.safeAreaInset(edge: .bottom, spacing: 0) {
+                if let clip = player.current {
+                    MiniPlayer(clip: clip)
+                        .frame(minHeight: 52)
+                        .glassEffect(.regular, in: Capsule())
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, 6)
+                }
+            }
+        }
+    }
+}
+
+struct MiniPlayer: View {
+    let clip: Clip
+    @Environment(Playback.self) var p
+    @Environment(\.tabViewBottomAccessoryPlacement) var placement
+    var body: some View {
+        HStack(spacing: 12) {
+            Button { TubaHaptic.buttons.play(); p.expanded = true } label: {
+                HStack {
+                    Poster(clip: clip,size:.compact).frame(width: 55, height: 34).clipShape(.rect(cornerRadius: 7))
+                    VStack(alignment: .leading) {
+                        Text(clip.title).font(.subheadline.weight(.semibold)).lineLimit(1)
+                        if placement != .inline {
+                            Text(p.error != nil ? "Playback unavailable" : p.buffering ? "Buffering…" : clip.channel)
+                                .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                        }
+                    }
+                    Spacer(minLength: 0)
+                }.contentShape(Rectangle())
+            }
+            if p.loading { ProgressView() }
+            else if p.error != nil {
+                Button("Retry", systemImage: "arrow.clockwise") { p.play(clip, at: p.elapsed) }
+            } else {
+                Button(p.wantsPlayback ? "Pause" : "Play",systemImage:p.wantsPlayback ? "pause.fill" : "play.fill") { TubaHaptic.buttons.play(); p.toggle() }
+            }
+            if placement != .inline && p.nextClip != nil {
+                Button("Next", systemImage: "forward.end.fill") { TubaHaptic.buttons.play(); p.next() }
+            }
+            Button("Close player", systemImage: "xmark") { TubaHaptic.buttons.play(); p.close() }
+        }.labelStyle(.iconOnly).buttonStyle(.plain).padding(.horizontal, 14)
+    }
+}
+
+extension View {
+    func phoneRotation(_ playback:Playback) -> some View {
+        onGeometryChange(for:Bool.self) { proxy in
+            proxy.size.width > proxy.size.height
+        } action: { horizontal in
+            if UIDevice.current.userInterfaceIdiom == .phone { playback.rotate(toLandscape:horizontal) }
+        }
+    }
+}
