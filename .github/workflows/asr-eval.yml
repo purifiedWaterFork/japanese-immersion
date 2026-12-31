@@ -1,0 +1,43 @@
+name: Measure missed words
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  MODEL_URL: https://huggingface.co/NeemaShioSe/Whisper-Anime-ggml/resolve/main/whisper-ja-anime-v0.3.bin
+  FLEURS: https://huggingface.co/datasets/google/fleurs/resolve/main/data/ja_jp
+
+jobs:
+  eval:
+    name: ${{ matrix.variant }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [model-only, v2-current, nomask, gentle, gentle-beam]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Build patched whisper.cpp
+        run: |
+          bash vendor/whisper/fetch.sh build/src
+          cmake -S build/src -B build/host -DCMAKE_BUILD_TYPE=Release
+          cmake --build build/host -j "$(nproc)" --target whisper-cli whisper-vad-speech-segments
+          pip install -q numpy soundfile
+      - name: Download model and Japanese speech
+        run: |
+          curl -fsSL --retry 3 "$MODEL_URL" -o build/model.bin
+          bash vendor/vad/fetch.sh
+          mkdir -p build/fleurs
+          curl -fsSL --retry 3 "$FLEURS/dev.tsv" -o build/fleurs/dev.tsv
+          curl -fsSL --retry 3 "$FLEURS/audio/dev.tar.gz" | tar -xz -C build/fleurs
+      - name: Transcribe and score
+        run: |
+          python scripts/asr_eval.py --variant ${{ matrix.variant }} \
+            --cli build/host/bin/whisper-cli --model build/model.bin \
+            --vad-bin build/host/bin/whisper-vad-speech-segments --vad-model Tuba/Models/ggml-silero.bin \
+            --tsv build/fleurs/dev.tsv --audio build/fleurs/dev

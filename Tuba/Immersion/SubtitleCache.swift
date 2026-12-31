@@ -17,7 +17,7 @@ struct SubtitleCache: Sendable {
         self.directory = directory
     }
 
-    static func key(media: String, model: String) -> String { media + "|ja|" + model + "|v2" }
+    static func key(media: String, model: String) -> String { media + "|ja|" + model + "|v3" }
 
     private func url(_ key: String) -> URL {
         let name = SHA256.hash(data: Data(key.utf8)).map { String(format: "%02x", $0) }.joined()

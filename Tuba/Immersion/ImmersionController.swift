@@ -299,15 +299,16 @@ final class ImmersionController {
                             cues.removeAll {
                                 SpeechPlan.support(start: $0.start - from, end: $0.end - from, speech: speech) < 0.25
                             }
+                            // Whisper's timestamps drift; Kitsune hears where each word really is.
+                            var tokens: [TimedToken] = []
                             if KitsuneAligner.isAvailable && !cues.isEmpty {
-                                // Whisper's timestamps drift; Kitsune hears where each word really is.
                                 let first = Int(group.start * SpeechSegmenter.rate)
                                 let original = Array(samples[first..<min(samples.count, first + piece.count)])
-                                if let tokens = try? await aligner.tokens(in: original) {
-                                    cues = SubtitleAligner.align(cues, to: tokens, offset: from + group.start)
-                                }
+                                tokens = (try? await aligner.tokens(in: original)) ?? []
                             }
-                            found += cues
+                            found += CueSplitter.split(cues) {
+                                tokens.isEmpty ? $0 : SubtitleAligner.align($0, to: tokens, offset: from + group.start)
+                            }
                         }
                     } catch is CancellationError {
                         working = nil

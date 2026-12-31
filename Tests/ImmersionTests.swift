@@ -70,6 +70,20 @@ final class ImmersionTests: XCTestCase {
         XCTAssertTrue(ImmersionController.isReady(cues: [], coverage: coverage, position: 0, duration: 600))
     }
 
+    func testLongRamblesBecomeShortLines() {
+        let text = "えっと今日は朝からずっと雨だったので家で本を読んでいたんですけど途中で眠くなってしまって気がついたらもう夕方でした。それで急いで買い物に行きました。"
+        let lines = CueSplitter.split([Cue(start: 0, end: 30, text: text)]) { $0 }
+        XCTAssertGreaterThan(lines.count, 3)
+        XCTAssertEqual(lines.map(\.text).joined(), text)
+        XCTAssertTrue(lines.allSatisfy { $0.end - $0.start <= CueSplitter.longest && $0.text.count <= CueSplitter.widest })
+        XCTAssertEqual(lines.last?.text, "それで急いで買い物に行きました。")
+    }
+
+    func testPausesKeepLinesApart() {
+        let phrases = [Cue(start: 0, end: 1, text: "はい、"), Cue(start: 3, end: 4, text: "そうですね")]
+        XCTAssertEqual(CueSplitter.pack(phrases).count, 2)
+    }
+
     @MainActor func testCueIndex() {
         let cues = [Cue(start: 1, end: 2, text: "a"), Cue(start: 3, end: 4, text: "b")]
         XCTAssertNil(ImmersionController.index(in: cues, at: 0.5))
