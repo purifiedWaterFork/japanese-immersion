@@ -36,6 +36,7 @@ targets:
       - sdk: Network.framework
       - sdk: Security.framework
       - sdk: SystemConfiguration.framework
+      - sdk: libz.tbd
       - package: YouTubeKit
       - framework: Frameworks/whisper.xcframework
         embed: false
