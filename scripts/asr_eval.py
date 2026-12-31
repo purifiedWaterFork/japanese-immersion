@@ -17,6 +17,7 @@ VARIANTS = {
     "nomask": dict(threshold=0.45, pad=200, mask=False, support=0.25),
     "gentle": dict(threshold=0.25, pad=500, mask=False, support=0.05),
     "gentle-beam": dict(threshold=0.25, pad=500, mask=False, support=0.05, beam=5),
+    "agc": dict(threshold=0.45, pad=200, mask=True, support=0.25, agc=True),
     "short15": dict(threshold=0.25, pad=300, mask=False, support=0.05, longest=15),
     "short8": dict(threshold=0.25, pad=300, mask=False, support=0.05, longest=8),
     "rescue": dict(threshold=0.25, pad=300, mask=False, support=0.05, rescue=3.0),
@@ -39,7 +40,19 @@ def write_wav(path, samples):
         out.writeframes((np.clip(samples, -1, 1) * 32767).astype(np.int16).tobytes())
 
 
-def build_audio(tsv, folder, clips, noisy):
+def level_up(samples):
+    """Raises quiet stretches, half a second at a time, by at most 12x."""
+    frame = RATE // 2
+    levels = np.array([np.sqrt(np.mean(samples[i:i + frame] ** 2)) for i in range(0, len(samples), frame)])
+    gains = np.clip(0.1 / np.maximum(levels, 1e-4), 1.0, 12.0)
+    gains[levels < 0.002] = 1.0
+    centres = np.arange(len(levels)) * frame + frame / 2
+    gain = np.interp(np.arange(len(samples)), centres, gains)
+    return np.clip(samples * gain, -1, 1).astype(np.float32)
+
+
+def build_audio(tsv, folder, clips, condition):
+    noisy = condition != "clean"
     rows = list(csv.reader(open(tsv, encoding="utf-8"), delimiter="\t", quoting=csv.QUOTE_NONE))
     rng = random.Random(7)
     seen, chosen = set(), []
@@ -51,7 +64,14 @@ def build_audio(tsv, folder, clips, noisy):
     parts, reference = [], []
     for index, row in enumerate(chosen):
         speech = read_wav(folder / row[1])
-        parts.append(speech * min(4.0, 0.5 / max(1e-3, float(np.abs(speech).max()))))
+        peak = float(np.abs(speech).max())
+        if condition == "noisy-even":
+            voiced = speech[np.abs(speech) > peak * 0.05]
+            parts.append(np.clip(speech * (0.1 / max(1e-5, float(np.sqrt(np.mean(voiced ** 2))))), -1, 1))
+        else:
+            if condition == "clean" and peak < 0.125:
+                print(f"QUIET CLIP peak={peak:.4f} {row[2][:20]}")
+            parts.append(speech * min(4.0, 0.5 / max(1e-3, peak)))
         reference.append(row[2])
         gap = 15.0 if index % 6 == 5 else rng.uniform(0.15, 0.8)
         parts.append(np.zeros(int(gap * RATE), np.float32))
@@ -117,6 +137,8 @@ def make_plan(speech, length, at_end, cut, longest=WINDOW):
 def pieces(audio, settings, args, work):
     """Yields (absolute start, samples, speech regions relative to the window, window start)."""
     total = len(audio) / RATE
+    if settings.get("agc"):
+        audio = level_up(audio)
     position = 0.0
     while total - position > 0.3:
         samples = audio[int(position * RATE):int(min(total, position + WINDOW) * RATE)]
@@ -268,13 +290,13 @@ def main():
         parser.add_argument("--" + name.replace("_", "-"), required=True, dest=name)
     parser.add_argument("--clips", type=int, default=30)
     args = parser.parse_args()
-    for noisy in [False, True]:
-        work = Path("build/eval") / f"{args.variant}-{int(noisy)}"
+    for condition in ["clean", "noisy", "noisy-even"]:
+        work = Path("build/eval") / f"{args.variant}-{condition}"
         work.mkdir(parents=True, exist_ok=True)
-        audio, reference = build_audio(args.tsv, Path(args.audio), args.clips, noisy)
+        audio, reference = build_audio(args.tsv, Path(args.audio), args.clips, condition)
         heard, dropped, calls = transcribe(audio, VARIANTS[args.variant], args, work)
         result = score(reference, heard)
-        print(f"RESULT {args.variant} {'noisy' if noisy else 'clean'} audio={len(audio) / RATE:.0f}s calls={calls} "
+        print(f"RESULT {args.variant} {condition} audio={len(audio) / RATE:.0f}s calls={calls} "
               f"cer={result['cer']:.1%} deleted={result['deleted']:.1%} inserted={result['inserted']:.1%}")
         print("MISSING RUNS", json.dumps(result["runs"][:25], ensure_ascii=False))
         print("FILTERED", json.dumps(dropped[:25], ensure_ascii=False))
