@@ -93,6 +93,7 @@ final class AnkiQueue {
     func succeeded(id: UUID) {
         guard let export = pending.first(where: { $0.id == id }) else { return }
         mined.insert(Self.key(export.word, export.noteType, export.deck))
+        AnkiSyncManager.shared.noteAdded(word: export.word, noteType: export.noteType, deck: export.deck)
         delete(export)
         LocalFileServer.shared.clearMedia()
         NotificationCenter.default.post(name: AnkiManager.wordAddedNotification, object: nil)

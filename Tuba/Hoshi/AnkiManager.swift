@@ -29,6 +29,10 @@ class AnkiManager {
     var showAllHandlebars: Bool = false
     
     var errorMessage: String?
+    var duplicateScope: DuplicateScope = .collection
+    var checkAllModels = false
+    var syncEndpoint = ""
+    var syncUsername = ""
     
     var isConnected: Bool {
         !availableDecks.isEmpty
@@ -205,13 +209,22 @@ class AnkiManager {
     }
     
     func checkDuplicates(fields: [String: String]) async -> [Bool] {
-        cardFormats.map { format in
+        let collection = AnkiSyncManager.shared
+        if collection.account != nil {
+            Task { await collection.update() }
+        }
+        return cardFormats.map { format in
             guard let word = firstFieldWord(format: format, resolve: { fields[$0] }),
                   let deck = format.selectedDeck,
                   let noteType = format.selectedNoteType else {
                 return false
             }
-            return AnkiQueue.shared.wasMined(word: word, noteType: noteType, deck: deck)
+            // A real collection also knows about deleted cards, so it replaces the local history.
+            guard collection.notesState != nil else {
+                return AnkiQueue.shared.wasMined(word: word, noteType: noteType, deck: deck)
+            }
+            return collection.isDuplicate(word: word, noteType: noteType, deck: deck,
+                                          scope: duplicateScope, checkAllModels: checkAllModels)
         }
     }
     
@@ -228,10 +241,15 @@ class AnkiManager {
             return
         }
         
+        var query = "\(firstField):\"\(word.replacingOccurrences(of: "\"", with: ""))\""
+        if let deck = format.selectedDeck {
+            let ids = AnkiSyncManager.shared.duplicates(word: word, noteType: noteTypeName, deck: deck,
+                                                        scope: duplicateScope, checkAllModels: checkAllModels)
+            if !ids.isEmpty { query = "nid:" + ids.map(String.init).joined(separator: ",") }
+        }
+        
         var urlComponents = URLComponents(string: Self.searchCallback)
-        urlComponents?.queryItems = [
-            URLQueryItem(name: "query", value: "\(firstField):\"\(word.replacingOccurrences(of: "\"", with: ""))\"")
-        ]
+        urlComponents?.queryItems = [URLQueryItem(name: "query", value: query)]
         
         if let url = urlComponents?.url {
             open(url)
@@ -263,7 +281,11 @@ class AnkiManager {
             availableNoteTypes: availableNoteTypes,
             selectedGlossaryFallback: selectedGlossaryFallback,
             popupSelectionTextFallback: popupSelectionTextFallback,
-            showAllHandlebars: showAllHandlebars
+            showAllHandlebars: showAllHandlebars,
+            duplicateScope: duplicateScope,
+            checkAllModels: checkAllModels,
+            syncEndpoint: syncEndpoint,
+            syncUsername: syncUsername
         )
         
         guard let directory = try? BookStorage.getAppDirectory() else {
@@ -506,6 +528,10 @@ class AnkiManager {
         disableShowNotes = config.disableShowNotes ?? (UserDefaults.standard.object(forKey: "disableShowNotes") as? Bool ?? false)
         compactGlossaries = config.compactGlossaries ?? false
         embedMedia = config.embedMedia ?? false
+        duplicateScope = config.duplicateScope ?? .collection
+        checkAllModels = config.checkAllModels ?? false
+        syncEndpoint = config.syncEndpoint ?? ""
+        syncUsername = config.syncUsername ?? ""
         availableDecks = config.availableDecks
         availableNoteTypes = config.availableNoteTypes
         selectedGlossaryFallback = config.selectedGlossaryFallback ?? ""

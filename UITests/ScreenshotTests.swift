@@ -48,6 +48,16 @@ final class ScreenshotTests: XCTestCase {
         immersion.tap()
         XCTAssertTrue(app.navigationBars["Immersion"].waitForExistence(timeout: 8))
         capture(app, "06 Immersion settings")
+
+        let anki = app.buttons["AnkiMobile"].firstMatch
+        for _ in 0..<3 where !anki.isHittable { app.swipeUp() }
+        anki.tap()
+        let collection = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Collection'")).firstMatch
+        XCTAssertTrue(collection.waitForExistence(timeout: 8))
+        capture(app, "07 Anki settings")
+        collection.tap()
+        XCTAssertTrue(app.navigationBars["Collection"].waitForExistence(timeout: 8))
+        capture(app, "08 Collection")
     }
 
     @MainActor private func capture(_ app: XCUIApplication, _ name: String) {

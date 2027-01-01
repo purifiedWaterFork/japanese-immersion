@@ -156,6 +156,25 @@ struct VideoLink {
 enum Feed: Hashable, Sendable {
     case home, explore, search(String), channel(String), channelShorts(String), related(String), shorts, shortSearch(String), live
     case channelHome(String), channelStreams(String)
+    case channelSorted(String, ChannelList, ChannelOrder), channelSearch(String, String)
+}
+
+/// A channel page that YouTube can reorder.
+enum ChannelList: String, Sendable {
+    case videos, shorts, streams
+
+    func feed(_ id: String) -> Feed {
+        switch self {
+        case .videos: .channel(id)
+        case .shorts: .channelShorts(id)
+        case .streams: .channelStreams(id)
+        }
+    }
+}
+
+/// The raw values are the labels of YouTube's own sort buttons with hl=en.
+enum ChannelOrder: String, CaseIterable, Sendable {
+    case latest = "Latest", popular = "Popular", oldest = "Oldest"
 }
 
 struct Chapter: Identifiable, Sendable {
@@ -267,6 +286,8 @@ struct Page: Sendable {
     var innerTubeContextJSON:Data?
     var discussion: [DiscussionItem] = []
     var banner:URL?
+    /// Continuation token of each sort button, by label.
+    var sorts:[String:String] = [:]
     var sections:[ChannelSection] = []
     var homeShelves:[HomeShelf] = []
 }
@@ -854,6 +875,7 @@ enum FeedParser {
            let content = selected["content"] {
             let layout = content as? ObjectMap
             let sections = (layout?["sectionListRenderer"] ?? layout?["richGridRenderer"]) as? ObjectMap
+            if let bar = sections?["header"] { result.sorts = sortTokens(bar) }
             if showcase,let items = sections?["contents"] as? [Any] {
                 var pending = [Clip]()
                 func section(_ item:Any) {
@@ -919,6 +941,18 @@ enum FeedParser {
         result.homeShelves.removeAll { $0.ids.isEmpty }
         result.chapters.sort { $0.id < $1.id }
         return result
+    }
+
+    static func sortTokens(_ header:Any) -> [String:String] {
+        let modern = (first("chipBarViewModel",in:header) as? ObjectMap)?["chips"] as? [ObjectMap]
+        let classic = (first("feedFilterChipBarRenderer",in:header) as? ObjectMap)?["contents"] as? [ObjectMap]
+        var tokens:[String:String] = [:]
+        for entry in modern ?? classic ?? [] {
+            guard let chip = (entry["chipViewModel"] ?? entry["chipCloudChipRenderer"]) as? ObjectMap,
+                  let token = (first("continuationCommand",in:chip) as? ObjectMap)?["token"] as? String else { continue }
+            tokens[text(chip["text"])] = token
+        }
+        return tokens
     }
 
     // A script can contain more assignments after the object. Ignore braces
@@ -1123,7 +1157,21 @@ struct Catalog: Sendable {
                 try await fetchPage(feed,after:nil,comments:comments)
             }
         }
+        if case .channelSorted(let id,let list,let order) = feed, previous == nil {
+            return try await sortedPage(list.feed(id),order:order)
+        }
         return try await fetchPage(feed,after:previous,comments:comments)
+    }
+
+    /// YouTube sorts a channel only through the button on its page, so load that first.
+    private func sortedPage(_ list:Feed, order:ChannelOrder) async throws -> Page {
+        var first = try await fetchPage(list,after:nil)
+        if order == .latest { return first }
+        guard let token = first.sorts[order.rawValue] else { throw CatalogError.noResults }
+        first.token = token
+        var sorted = try await fetchPage(list,after:first)
+        sorted.sorts = first.sorts
+        return sorted
     }
 
     private func fetchPage(_ feed: Feed, after previous: Page? = nil, comments: Bool = false) async throws -> Page {
@@ -1140,6 +1188,9 @@ struct Catalog: Sendable {
         case .channel(let id): url.path = "/channel/\(id)/videos"
         case .channelHome(let id): url.path = "/channel/\(id)/featured"
         case .channelStreams(let id): url.path = "/channel/\(id)/streams"
+        case .channelSorted(let id,let list,_): url.path = "/channel/\(id)/\(list.rawValue)"
+        case .channelSearch(let id,let term):
+            url.path = "/channel/\(id)/search"; query.append(.init(name: "query", value: term))
         case .related(let id):
             url.path = "/watch"; endpoint = "next"; query.append(.init(name: "v", value: id))
         case .search(let term):

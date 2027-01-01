@@ -42,3 +42,10 @@ The dictionary popup, dictionary management, audio sources and AnkiMobile integr
 ## ONNX Runtime and Silero VAD
 
 [ONNX Runtime](https://github.com/microsoft/onnxruntime) (MIT) runs Kitsune. [Silero VAD](https://github.com/snakers4/silero-vad) (MIT) detects speech.
+
+## Anki collection sync and duplicate check
+
+`Tuba/Hoshi/AnkiSync*.swift` and `AnkiCollectionView.swift` are adapted from
+[Hoshi Reader](https://github.com/Manhhao/Hoshi-Reader), GPL-3.0-or-later,
+copyright Manhhao. They use [Zstandard](https://github.com/facebook/zstd) (BSD) and
+[ZIPFoundation](https://github.com/weichsel/ZIPFoundation) (MIT).

@@ -11,6 +11,7 @@ import SwiftUI
 struct AnkiSettingsView: View {
     @State private var ankiManager = AnkiManager.shared
     @State private var queue = AnkiQueue.shared
+    @State private var collection = AnkiSyncManager.shared
     @State private var confirmFetch = false
 
     private let maxFormats = 3
@@ -25,6 +26,22 @@ struct AnkiSettingsView: View {
                 if !ankiManager.isConnected {
                     Text("AnkiMobile is required to mine words.")
                 }
+            }
+
+            Section {
+                NavigationLink {
+                    AnkiCollectionView()
+                } label: {
+                    LabeledContent("Collection") {
+                        switch collection.notesState?.source {
+                        case .sync: Text("Synced")
+                        case .backup: Text("Backup")
+                        case nil: Text("None")
+                        }
+                    }
+                }
+            } footer: {
+                Text("Import an Anki backup or log in to a sync server so the popup can tell which words you already have.")
             }
 
             if !queue.pending.isEmpty {

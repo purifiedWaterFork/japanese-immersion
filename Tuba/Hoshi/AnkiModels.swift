@@ -56,6 +56,31 @@ struct AnkiConfig: Codable {
     let selectedGlossaryFallback: String?
     let popupSelectionTextFallback: String?
     let showAllHandlebars: Bool?
+    let duplicateScope: DuplicateScope?
+    let checkAllModels: Bool?
+    let syncEndpoint: String?
+    let syncUsername: String?
+}
+
+enum DuplicateScope: String, Codable, CaseIterable {
+    case collection
+    case deck
+    case deckroot
+}
+
+struct AnkiSyncAccount: Codable, Equatable {
+    let endpoint: URL
+    var currentEndpoint: URL
+    var username: String
+    var hkey: String
+}
+
+/// A card mined here that the imported or synced collection doesn't hold yet.
+struct AnkiPendingNote: Codable, Equatable {
+    let word: String
+    let noteType: String
+    let deck: String
+    let added: Date
 }
 
 /// What the app knows about the moment being mined.

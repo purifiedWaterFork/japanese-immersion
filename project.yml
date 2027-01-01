@@ -10,6 +10,12 @@ packages:
   hoshidicts:
     url: https://github.com/Manhhao/hoshidicts.git
     revision: ad0d7038f1e89495f40f9856d0a87c2c4577187f
+  zstd:
+    url: https://github.com/facebook/zstd.git
+    from: 1.5.7
+  ZIPFoundation:
+    url: https://github.com/weichsel/ZIPFoundation.git
+    from: 0.9.19
 settings:
   base:
     SWIFT_VERSION: "6.0"
@@ -38,6 +44,9 @@ targets:
       - sdk: SystemConfiguration.framework
       - sdk: libz.tbd
       - package: YouTubeKit
+      - package: zstd
+        product: libzstd
+      - package: ZIPFoundation
       - framework: Frameworks/whisper.xcframework
         embed: false
       - package: hoshidicts
@@ -81,6 +90,7 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: io.github.pdmiv.TubaTests
     dependencies:
       - target: Tuba
+      - package: ZIPFoundation
   TubaUITests:
     type: bundle.ui-testing
     platform: iOS

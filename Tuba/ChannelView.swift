@@ -1,12 +1,24 @@
 import SwiftUI
 
 enum ChannelTab:String,CaseIterable {
-    case featured = "Featured", uploads = "Uploads", recommended = "Recommended", streams = "Livestreams"
+    case featured = "Featured", uploads = "Uploads", shorts = "Shorts", streams = "Livestreams", recommended = "Recommended"
 
-    func feed(_ id:String) -> Feed {
+    var list:ChannelList? {
         switch self {
+        case .uploads: .videos
+        case .shorts: .shorts
+        case .streams: .streams
+        case .featured,.recommended: nil
+        }
+    }
+
+    func feed(_ id:String, order:ChannelOrder = .latest, search:String = "") -> Feed {
+        if !search.isEmpty { return .channelSearch(id,search) }
+        if let list, order != .latest { return .channelSorted(id,list,order) }
+        return switch self {
         case .featured: .channelHome(id)
         case .uploads,.recommended: .channel(id)
+        case .shorts: .channelShorts(id)
         case .streams: .channelStreams(id)
         }
     }
@@ -18,6 +30,9 @@ struct ChannelView: View {
     let owner:Clip
     @State private var tab = ChannelTab.featured
     @State private var profile:Page?
+    @State private var order = ChannelOrder.latest
+    @State private var query = ""
+    @State private var search = ""
 
     private var creator:Clip {
         var clip = owner
@@ -29,11 +44,14 @@ struct ChannelView: View {
     }
 
     var body:some View {
-        Browsing(feed:tab.feed(owner.channelID),owner:creator,
-                 channelHeader:ChannelHeader(owner:creator,banner:profile?.banner,tab:$tab),onChannelPage:{ page in
+        Browsing(feed:tab.feed(owner.channelID,order:order,search:search),owner:creator,
+                 channelHeader:ChannelHeader(owner:creator,banner:profile?.banner,tab:$tab,order:$order,searching:!search.isEmpty),onChannelPage:{ page in
             if profile == nil || page.banner != nil { profile = page }
         })
-            .id(tab.rawValue + (tab == .recommended && flowEnabled && !library.privateMode ? "-personal" : ""))
+            .id([tab.rawValue,order.rawValue,search,tab == .recommended && flowEnabled && !library.privateMode ? "personal" : ""])
+            .searchable(text:$query,prompt:"Search this channel")
+            .onSubmit(of:.search) { search = query.trimmingCharacters(in:.whitespacesAndNewlines) }
+            .onChange(of:query) { _,text in if text.isEmpty { search = "" } }
             .navigationTitle(creator.channel)
             .navigationBarTitleDisplayMode(.inline)
     }
@@ -44,6 +62,8 @@ struct ChannelHeader: View {
     let owner:Clip
     let banner:URL?
     @Binding var tab:ChannelTab
+    @Binding var order:ChannelOrder
+    let searching:Bool
 
     var body:some View {
         VStack(alignment:.leading,spacing:14) {
@@ -58,6 +78,22 @@ struct ChannelHeader: View {
                 ChannelAlertButton(clip:owner)
                 ChannelButton(clip:owner)
             }
+            if searching {
+                Text("Search results").font(.headline)
+            } else {
+                tabs
+                if tab.list != nil {
+                    Picker("Sort",selection:$order) {
+                        ForEach(ChannelOrder.allCases,id:\.self) { Text($0.rawValue).tag($0) }
+                    }
+                    .pickerStyle(.segmented)
+                    .onChange(of:order) { _,_ in TubaHaptic.buttons.play() }
+                }
+            }
+        }
+    }
+
+    private var tabs: some View {
             ScrollView(.horizontal) {
                 HStack(spacing:8) {
                     ForEach(ChannelTab.allCases,id:\.self) { choice in
@@ -68,6 +104,5 @@ struct ChannelHeader: View {
                     }
                 }
             }.scrollIndicators(.hidden).modifier(FeedScrollFeedback(horizontal:true))
-        }
     }
 }
